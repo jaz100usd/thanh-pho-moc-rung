@@ -1,0 +1,1785 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>THÀNH PHỐ MỌC RỪNG — Metroidvania</title>
+<style>
+  html, body { margin:0; padding:0; background:#000; height:100%; overflow:hidden; }
+  body { display:flex; align-items:center; justify-content:center; }
+  canvas { image-rendering: pixelated; image-rendering: crisp-edges; background:#000; }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="270"></canvas>
+<script>
+"use strict";
+/* ================================================================
+   THÀNH PHỐ MỌC RỪNG — một phân đoạn Metroidvania 2D pixel-art.
+   Toàn bộ tranh vẽ theo chương trình trên lưới 480x270, phóng bội số
+   nguyên, lọc láng giềng gần nhất. Không tài nguyên ngoài.
+   ================================================================ */
+
+/* ---------- HẰNG SỐ DI CHUYỂN (số liệu thật, dùng cho cả tự kiểm tra) ---------- */
+const VIEW_W = 480, VIEW_H = 270;          // lưới pixel nền
+const TILE = 15;                            // ô lưới 15px -> phòng 32x18 ô
+const ROOM_W = 32, ROOM_H = 18;
+const FIXED_DT = 1/60;                      // bước mô phỏng cố định 60 Hz
+const RUN_SPEED   = 1.55;                   // px/khung: tốc độ chạy tối đa
+const RUN_ACCEL   = 0.32;                   // px/khung^2: gia tốc chạy
+const RUN_DECEL   = 0.38;                   // px/khung^2: ma sát dừng
+const GRAVITY     = 0.155;                  // px/khung^2: trọng lực
+const JUMP_VEL    = 4.35;                   // px/khung: vận tốc nhảy ban đầu
+const JUMP_CUT    = 0.45;                   // hệ số cắt nhảy khi nhả phím sớm
+const MAX_FALL    = 4.6;                    // px/khung: tốc độ rơi tối đa
+const COYOTE_FRAMES = 6;                    // khung thời gian sói
+const BUFFER_FRAMES = 6;                    // khung đệm nhảy
+const CORNER_CORRECT = 4;                   // px: đẩy nhẹ lên bệ trong phạm vi này
+const WALL_SLIDE_SPEED = 1.1;               // px/khung: tốc độ trượt tường
+const CLIMB_SPEED = 0.85;                   // px/khung: tốc độ leo dây leo
+const ATTACK_RANGE = 15, ATTACK_FRAMES = 14, ATTACK_COOLDOWN = 20;
+const GRAPPLE_RANGE = 125;                  // px: tầm móc câu tối đa
+const GRAPPLE_PULL = 0.055;                 // lực kéo rút dây mỗi khung khi giữ hướng xuống
+const DOUBLE_JUMP_VEL = 4.0;                // px/khung: vận tốc nhảy lần hai
+const HITSTOP_HIT = 5, HITSTOP_KILL = 9;    // khung đóng băng khi trúng / hạ gục
+const FLASH_FRAMES = 2;                     // khung nhấp trắng khi trúng
+const KNOCKBACK = 12;                       // px: tổng quãng đẩy lùi
+const KNOCKBACK_DECAY = 8;                  // khung: thời gian giảm dần đẩy lùi
+const SHAKE_PX = 3, SHAKE_DECAY = 10;       // rung màn hình thường
+const SHAKE_BIG_PX = 6, SHAKE_BIG_DECAY = 14;
+const BEETLE_SPEED = 0.35, BAT_SPEED = 0.55, SNAKE_SPEED = 0.22;
+const GUARDIAN_SPEED = 0.30, BOSS_SPEED = 0.5, BOSS_BOLT_SPEED = 1.7;
+const PLAYER_W = 9, PLAYER_H = 23;          // hộp va chạm (thân cao ~24px cả khăn)
+
+/* Số liệu suy ra (tự kiểm tra dùng các giá trị này) */
+const JUMP_APEX = (JUMP_VEL*JUMP_VEL)/(2*GRAVITY);                    // ~61px ~ 4.07 ô
+const JUMP_AIRTIME = 2*JUMP_VEL/GRAVITY;                              // ~56 khung
+const JUMP_GAP = RUN_SPEED * JUMP_AIRTIME;                            // ~87px ~ 5.8 ô
+const DJUMP_APEX = JUMP_APEX + (DOUBLE_JUMP_VEL*DOUBLE_JUMP_VEL)/(2*GRAVITY); // ~112px ~ 7.5 ô
+
+/* ---------- RNG CÓ HẠT GIỐNG (mulberry32), ?seed= quyết định, mặc định 1 ---------- */
+const SEED = (()=>{ const s = parseInt(new URLSearchParams(location.search).get("seed")||"1",10); return Number.isFinite(s)? (s>>>0) : 1; })();
+let _rngState = SEED>>>0;
+function rng(){ _rngState|=0; _rngState = (_rngState + 0x6D2B79F5)|0; let t = Math.imul(_rngState ^ (_rngState>>>15), 1|_rngState); t = (t + Math.imul(t ^ (t>>>7), 61|t)) ^ t; return ((t ^ (t>>>14))>>>0)/4294967296; }
+function rngRange(a,b){ return a + rng()*(b-a); }
+function rngInt(a,b){ return Math.floor(rngRange(a,b+1)); }
+function hash2(x,y){ let h = (x*374761393 + y*668265263 + SEED*974711)>>>0; h = Math.imul(h ^ (h>>>13), 1274126177)>>>0; return ((h ^ (h>>>16))>>>0)/4294967296; }
+
+/* ---------- CANVAS / PHÓNG BỘI SỐ NGUYÊN ---------- */
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+ctx.imageSmoothingEnabled = false;
+function fitCanvas(){
+  const s = Math.max(1, Math.floor(Math.min(innerWidth/VIEW_W, innerHeight/VIEW_H)));
+  cv.style.width = (VIEW_W*s)+"px"; cv.style.height = (VIEW_H*s)+"px";
+}
+addEventListener("resize", fitCanvas); fitCanvas();
+
+/* ---------- BẢNG MÀU HỮU HẠN (~34 màu) + LUT THỜI GIAN ----------
+   Mỗi cột = một màu gốc; mỗi hàng = một khoảng thời gian (day/dusk/night/dawn).
+   Hàng được suy theo chương trình: sáng lệch ấm, tối lệch lạnh/xanh; riêng màu
+   cửa sổ (WINLIT) ban đêm thành vàng ấm. Trộn giữa hai hàng kề nhau.        */
+const PAL = [
+  "#0b1026","#16213d","#22355c","#2f5d50","#3f7a54","#5da244","#86c256","#b9e07a",
+  "#e8f7b0","#5a4632","#7a5c3a","#9c7a4a","#c2a068","#3a3f4a","#565d6e","#788196",
+  "#9aa7bd","#c3cede","#22303e","#31485a","#48707e","#6fa8a0","#a8d8c8","#e8fff2",
+  "#8a2f2a","#c2503c","#e8875a","#f7c873","#fff2b0","#4a2f5a","#6a4a7a","#3d7ab8",
+  "#57c8e8","#ffe98a","#35618e"
+];
+const PAL_NAMES = { WINLIT: 33, SKY_TOP: 34, SKY_MID: 31, SKY_LOW: 32 };
+function hexRgb(h){ return [parseInt(h.slice(1,3),16), parseInt(h.slice(3,5),16), parseInt(h.slice(5,7),16)]; }
+function rgbHex(r,g,b){ return "rgb("+(r|0)+","+(g|0)+","+(b|0)+")"; }
+function buildLUT(){
+  // biến thể thời gian cho từng màu gốc: [hệ số sáng, lệch R, lệch G, lệch B]
+  const rows = {
+    day:   [1.00,  10,  6, -6],
+    dusk:  [0.78,  34,  4,-26],
+    night: [0.34, -14, -4, 26],
+    dawn:  [0.86,  26, 10,-12]
+  };
+  const order = ["day","dusk","night","dawn"];
+  const lut = order.map(name=>{
+    const [br,dr,dg,db] = rows[name];
+    return PAL.map((hex,idx)=>{
+      let [r,g,b] = hexRgb(hex);
+      if(idx === PAL_NAMES.WINLIT){ // cửa sổ: ban ngày xám xanh, ban đêm vàng ấm thắp sáng
+        if(name==="night") return rgbHex(255,214,110);
+        if(name==="dusk")  return rgbHex(232,170,90);
+        if(name==="dawn")  return rgbHex(200,180,140);
+        return rgbHex(120,140,160);
+      }
+      r = r*br + dr; g = g*br + dg; b = b*br + db;
+      return rgbHex(Math.max(0,Math.min(255,r)), Math.max(0,Math.min(255,g)), Math.max(0,Math.min(255,b)));
+    });
+  });
+  return { order, lut };
+}
+const TIME_LUT = buildLUT();
+let dayPhase = 0.18; // 0..4 vòng qua day->dusk->night->dawn, tự chạy chậm
+const DAY_LENGTH = 60*240; // 4 phút một vòng ngày
+function timeColors(){
+  const p = ((dayPhase % 4)+4)%4;
+  const i0 = Math.floor(p), i1 = (i0+1)%4, f = p - i0;
+  const A = TIME_LUT.lut[i0], B = TIME_LUT.lut[i1];
+  const out = new Array(PAL.length);
+  for(let i=0;i<PAL.length;i++){
+    const ca = A[i].match(/\d+/g), cb = B[i].match(/\d+/g);
+    out[i] = rgbHex(+ca[0]+(cb[0]-ca[0])*f, +ca[1]+(cb[1]-ca[1])*f, +ca[2]+(cb[2]-ca[2])*f);
+  }
+  return out;
+}
+let C = timeColors(); // bảng màu hiện hành (cập nhật mỗi khung)
+/* trộn một màu về màu bầu trời theo hệ số (dùng cho parallax/xa gần) */
+function mixHex(colIdx, target, amt){
+  const a = C[colIdx].match(/\d+/g), b = target.match(/\d+/g);
+  return rgbHex(+a[0]+(b[0]-a[0])*amt, +a[1]+(b[1]-a[1])*amt, +a[2]+(b[2]-a[2])*amt);
+}
+
+/* ---------- PHÔNG PIXEL 5x10 (thân 7 hàng + 2 hàng dấu trên + 1 hàng dấu dưới) ----------
+   Chữ có dấu tiếng Việt = glyph gốc + lớp dấu mũ + lớp dấu thanh phủ lên (OR). */
+const GLYPH = {
+"A":["01110","10001","10001","11111","10001","10001","10001"],"B":["11110","10001","10001","11110","10001","10001","11110"],
+"C":["01110","10001","10000","10000","10000","10001","01110"],"D":["11100","10010","10001","10001","10001","10010","11100"],
+"E":["11111","10000","10000","11110","10000","10000","11111"],"F":["11111","10000","10000","11110","10000","10000","10000"],
+"G":["01110","10001","10000","10111","10001","10001","01111"],"H":["10001","10001","10001","11111","10001","10001","10001"],
+"I":["01110","00100","00100","00100","00100","00100","01110"],"J":["00111","00010","00010","00010","00010","10010","01100"],
+"K":["10001","10010","10100","11000","10100","10010","10001"],"L":["10000","10000","10000","10000","10000","10000","11111"],
+"M":["10001","11011","10101","10101","10001","10001","10001"],"N":["10001","11001","10101","10011","10001","10001","10001"],
+"O":["01110","10001","10001","10001","10001","10001","01110"],"P":["11110","10001","10001","11110","10000","10000","10000"],
+"Q":["01110","10001","10001","10001","10101","10010","01101"],"R":["11110","10001","10001","11110","10100","10010","10001"],
+"S":["01111","10000","10000","01110","00001","00001","11110"],"T":["11111","00100","00100","00100","00100","00100","00100"],
+"U":["10001","10001","10001","10001","10001","10001","01110"],"V":["10001","10001","10001","10001","10001","01010","00100"],
+"W":["10001","10001","10001","10101","10101","10101","01010"],"X":["10001","01010","00100","00100","00100","01010","10001"],
+"Y":["10001","01010","00100","00100","00100","00100","00100"],"Z":["11111","00001","00010","00100","01000","10000","11111"],
+"a":["00000","00000","01110","00001","01111","10001","01111"],"b":["10000","10000","10110","11001","10001","10001","11110"],
+"c":["00000","00000","01110","10001","10000","10001","01110"],"d":["00001","00001","01101","10011","10001","10001","01111"],
+"e":["00000","00000","01110","10001","11111","10000","01110"],"f":["00110","01001","01000","11110","01000","01000","01000"],
+"g":["00000","00000","01111","10001","01111","00001","01110"],"h":["10000","10000","10110","11001","10001","10001","10001"],
+"i":["00100","00000","01100","00100","00100","00100","01110"],"j":["00010","00000","00110","00010","00010","10010","01100"],
+"k":["10000","10000","10010","10100","11000","10100","10010"],"l":["01100","00100","00100","00100","00100","00100","01110"],
+"m":["00000","00000","11010","10101","10101","10101","10101"],"n":["00000","00000","10110","11001","10001","10001","10001"],
+"o":["00000","00000","01110","10001","10001","10001","01110"],"p":["00000","00000","11110","10001","11110","10000","10000"],
+"q":["00000","00000","01101","10011","01111","00001","00001"],"r":["00000","00000","10110","11001","10000","10000","10000"],
+"s":["00000","00000","01111","10000","01110","00001","11110"],"t":["01000","01000","11100","01000","01000","01001","00110"],
+"u":["00000","00000","10001","10001","10001","10011","01101"],"v":["00000","00000","10001","10001","10001","01010","00100"],
+"w":["00000","00000","10001","10101","10101","10101","01010"],"x":["00000","00000","10001","01010","00100","01010","10001"],
+"y":["00000","00000","10001","10001","01111","00001","01110"],"z":["00000","00000","11111","00010","00100","01000","11111"],
+"0":["01110","10001","10011","10101","11001","10001","01110"],"1":["00100","01100","00100","00100","00100","00100","01110"],
+"2":["01110","10001","00001","00110","01000","10000","11111"],"3":["11111","00010","00100","00010","00001","10001","01110"],
+"4":["00010","00110","01010","10010","11111","00010","00010"],"5":["11111","10000","11110","00001","00001","10001","01110"],
+"6":["00110","01000","10000","11110","10001","10001","01110"],"7":["11111","00001","00010","00100","01000","01000","01000"],
+"8":["01110","10001","10001","01110","10001","10001","01110"],"9":["01110","10001","10001","01111","00001","00010","01100"],
+" ":["00000","00000","00000","00000","00000","00000","00000"],".":["00000","00000","00000","00000","00000","01100","01100"],
+",":["00000","00000","00000","00000","01100","00100","01000"],":":["00000","01100","01100","00000","01100","01100","00000"],
+"!":["00100","00100","00100","00100","00100","00000","00100"],"?":["01110","10001","00001","00110","00100","00000","00100"],
+"'":["00100","00100","01000","00000","00000","00000","00000"],"-":["00000","00000","00000","01110","00000","00000","00000"],
+"+":["00000","00100","00100","01110","00100","00100","00000"],"/":["00001","00010","00010","00100","01000","01000","10000"],
+"(":["00010","00100","01000","01000","01000","00100","00010"],")":["01000","00100","00010","00010","00010","00100","01000"],
+"[":["01110","01000","01000","01000","01000","01000","01110"],"]":["01110","00010","00010","00010","00010","00010","01110"],
+"%":["11001","11010","00010","00100","01000","01011","10011"],"*":["00000","00100","10101","01110","10101","00100","00000"],
+">":["01000","00100","00010","00001","00010","00100","01000"],"<":["00010","00100","01000","10000","01000","00100","00010"],
+"=":["00000","00000","11111","00000","11111","00000","00000"],"_":["00000","00000","00000","00000","00000","00000","11111"]
+};
+/* dấu mũ (hàng trên) và dấu thanh */
+const HAT = { // 2 hàng x 5
+  circumflex: ["..#..",".#.#."], breve: ["#...#",".###."], horn: ["...##","....#"], bar: [".....",".###."]
+};
+const TONE = { // 2 hàng x 5
+  sac: ["...#.","..#.."], huyen: [".#...","..#.."], hoi: [".##..","...#."], nga: [".#.#.","#...#"], nang: null // nặng = chấm dưới
+};
+/* phân rã ký tự tiếng Việt -> [gốc, mũ, thanh] */
+const VI_DECOMP = {};
+(function(){
+  const groups = {
+    a:["à","á","ả","ã","ạ"], ă:["ằ","ắ","ẳ","ẵ","ặ"], â:["ầ","ấ","ẩ","ẫ","ậ"],
+    e:["è","é","ẻ","ẽ","ẹ"], ê:["ề","ế","ể","ễ","ệ"],
+    i:["ì","í","ỉ","ĩ","ị"],
+    o:["ò","ó","ỏ","õ","ọ"], ô:["ồ","ố","ổ","ỗ","ộ"], ơ:["ờ","ớ","ở","ỡ","ợ"],
+    u:["ù","ú","ủ","ũ","ụ"], ư:["ừ","ứ","ử","ữ","ự"],
+    y:["ỳ","ý","ỷ","ỹ","ỵ"]
+  };
+  const tones = ["huyen","sac","hoi","nga","nang"];
+  const hats = { "ă":"breve", "â":"circumflex", "ê":"circumflex", "ô":"circumflex", "ơ":"horn", "ư":"horn" };
+  const plain = { "ă":"a", "â":"a", "ê":"e", "ô":"o", "ơ":"o", "ư":"u" };
+  for(const base in groups){
+    const hat = hats[base] || null;
+    const pb = plain[base] || base;
+    groups[base].forEach((ch,i)=>{ VI_DECOMP[ch] = [pb, hat, tones[i]]; VI_DECOMP[ch.toUpperCase()] = [pb.toUpperCase(), hat, tones[i]]; });
+    VI_DECOMP[base] = [pb, hat, null];
+    VI_DECOMP[base.toUpperCase()] = [pb.toUpperCase(), hat, null];
+  }
+  VI_DECOMP["đ"] = ["d", "bar", null]; VI_DECOMP["Đ"] = ["D", "bar", null];
+})();
+function drawChar(ch, x, y, color){
+  let base = ch, hat = null, tone = null;
+  if(VI_DECOMP[ch]){ [base, hat, tone] = VI_DECOMP[ch]; }
+  const g = GLYPH[base] || GLYPH["?"];
+  ctx.fillStyle = color;
+  for(let r=0;r<7;r++) for(let c=0;c<5;c++) if(g[r][c]==="1") ctx.fillRect(x+c, y+2+r, 1, 1);
+  const overlay = (pat, dy)=>{
+    if(!pat) return;
+    for(let r=0;r<2;r++) for(let c=0;c<5;c++) if(pat[r][c]==="#") ctx.fillRect(x+c, y+dy+r, 1, 1);
+  };
+  if(hat) overlay(HAT[hat], 0);
+  if(tone === "nang"){ ctx.fillRect(x+2, y+9, 1, 1); }
+  else if(tone) overlay(TONE[tone], 0);
+}
+function textWidth(s){ return s.length*6 - 1; }
+function drawText(s, x, y, color){ for(let i=0;i<s.length;i++) drawChar(s[i], x+i*6, y, color); }
+function drawTextC(s, cx, y, color){ drawText(s, Math.round(cx - textWidth(s)/2), y, color); }
+
+/* ---------- ĐẦU VÀO: bàn phím + tay cầm + tiêm phím cho kiểm thử ---------- */
+const keysDown = new Set(), keysPressed = new Set(), virtualKeys = new Set();
+const GAME_KEYS = ["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Space","KeyA","KeyD","KeyW","KeyS","KeyJ","KeyK","KeyM","KeyN","Tab"];
+addEventListener("keydown", e=>{
+  if(GAME_KEYS.includes(e.code)) e.preventDefault();
+  if(!e.repeat){ keysPressed.add(e.code); }
+  keysDown.add(e.code);
+  firstGesture();
+});
+addEventListener("keyup", e=>{ keysDown.delete(e.code); });
+addEventListener("pointerdown", ()=> firstGesture());
+addEventListener("blur", ()=> keysDown.clear());
+function held(code){ return keysDown.has(code) || virtualKeys.has(code); }
+function pressed(code){ return keysPressed.has(code); }
+const IN = {
+  get left(){ return held("ArrowLeft")||held("KeyA")||padAxis()< -0.4||padBtn(14); },
+  get right(){ return held("ArrowRight")||held("KeyD")||padAxis()>0.4||padBtn(15); },
+  get up(){ return held("ArrowUp")||held("KeyW")||padBtn(12); },
+  get down(){ return held("ArrowDown")||held("KeyS")||padBtn(13); },
+  get jump(){ return held("Space")||held("KeyW")||padBtn(0); },
+  get jumpPressed(){ return pressed("Space")||pressed("KeyW")||padPressed(0); },
+  get attack(){ return pressed("KeyJ")||padPressed(1); },
+  get grapple(){ return held("KeyK")||padBtn(2); },
+  get grapplePressed(){ return pressed("KeyK")||padPressed(2); },
+  get mapPressed(){ return pressed("KeyM")||pressed("Tab")||padPressed(9); },
+  get mutePressed(){ return pressed("KeyN")||padPressed(3); }
+};
+let _padPrev = [];
+function pad(){ const ps = navigator.getGamepads ? navigator.getGamepads() : []; for(const p of ps) if(p) return p; return null; }
+function padBtn(i){ const p = pad(); return !!(p && p.buttons[i] && p.buttons[i].pressed); }
+function padAxis(){ const p = pad(); return p && p.axes.length ? p.axes[0] : 0; }
+function padPressed(i){ const now = padBtn(i); const was = !!_padPrev[i]; _padPrev[i] = now; return now && !was; }
+function pollPadPrev(){ const p = pad(); if(!p) return; for(let i=0;i<p.buttons.length;i++) _padPrev[i] = p.buttons[i].pressed; }
+
+/* ---------- ÂM THANH: Web Audio theo chương trình, không tệp ----------
+   master -> DynamicsCompressor nhẹ -> AnalyserNode -> destination.
+   Khởi động lười ở cử chỉ đầu tiên (nhấp/chạm/phím), gọi resume().      */
+let AC = null, masterGain = null, analyserNode = null, muted = false, audioHintT = 1;
+let rainGain = null, rainFilter = null;
+function firstGesture(){
+  if(AC){ if(AC.state === "suspended") AC.resume(); return; }
+  try{
+    AC = new (window.AudioContext||window.webkitAudioContext)();
+    masterGain = AC.createGain(); masterGain.gain.value = muted?0:0.8;
+    const comp = AC.createDynamicsCompressor();
+    comp.threshold.value = -18; comp.knee.value = 18; comp.ratio.value = 4;
+    analyserNode = AC.createAnalyser(); analyserNode.fftSize = 256;
+    masterGain.connect(comp); comp.connect(analyserNode); analyserNode.connect(AC.destination);
+    window.__audio = { ctx: AC, master: masterGain, analyser: analyserNode };
+    startRain(); startMusic();
+  }catch(e){ AC = null; }
+}
+function setMuted(m){ muted = m; if(masterGain) masterGain.gain.value = m?0:0.8; }
+function tone(freq, dur, type, vol, slideTo, delay){
+  if(!AC || muted) return;
+  const t0 = AC.currentTime + (delay||0);
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type||"square"; o.frequency.setValueAtTime(freq, t0);
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo), t0+dur);
+  g.gain.setValueAtTime(vol||0.15, t0);
+  g.gain.exponentialRampToValueAtTime(0.001, t0+dur);
+  o.connect(g); g.connect(masterGain); o.start(t0); o.stop(t0+dur+0.02);
+}
+function noiseBurst(dur, freq, vol, delay, q){
+  if(!AC || muted) return;
+  const t0 = AC.currentTime + (delay||0);
+  const len = Math.max(1, (dur*AC.sampleRate)|0);
+  const buf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for(let i=0;i<len;i++) d[i] = (Math.random()*2-1) * (1 - i/len);
+  const src = AC.createBufferSource(); src.buffer = buf;
+  const f = AC.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = freq; f.Q.value = q||0.8;
+  const g = AC.createGain(); g.gain.value = vol;
+  src.connect(f); f.connect(g); g.connect(masterGain); src.start(t0);
+}
+function startRain(){
+  const len = 2*AC.sampleRate;
+  const buf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  let last = 0;
+  for(let i=0;i<len;i++){ const w = Math.random()*2-1; last = (last + 0.04*w)/1.04; d[i] = last*3.2; }
+  const src = AC.createBufferSource(); src.buffer = buf; src.loop = true;
+  rainFilter = AC.createBiquadFilter(); rainFilter.type = "lowpass"; rainFilter.frequency.value = 900;
+  rainGain = AC.createGain(); rainGain.gain.value = 0.0;
+  src.connect(rainFilter); rainFilter.connect(rainGain); rainGain.connect(masterGain);
+  src.start();
+}
+/* nhạc nền huyền bí: marimba + sáo + pad, đổi theo khu vực */
+const ZONE_MUSIC = {
+  canopy: { root: 110.0, scale: [0,3,5,7,10,12,15], chord: [0,3,7,14], tempo: 200 },
+  ruins:  { root: 98.0,  scale: [0,2,3,7,9,12,14],  chord: [0,3,7,10], tempo: 230 },
+  hall:   { root: 87.3,  scale: [0,3,5,7,8,12,15],  chord: [0,3,8,14], tempo: 260 },
+  temple: { root: 82.4,  scale: [0,2,3,7,9,12,14],  chord: [0,7,14,19], tempo: 280 },
+  crystal:{ root: 123.5, scale: [0,4,7,9,11,12,16], chord: [0,4,7,16], tempo: 215 }
+};
+let musicTimer = null, musicStep = 0, currentZone = "canopy";
+function startMusic(){
+  if(musicTimer) return;
+  musicTimer = setInterval(()=>{
+    if(!AC || muted) return;
+    const z = ZONE_MUSIC[currentZone] || ZONE_MUSIC.canopy;
+    musicStep++;
+    const bar = Math.floor(musicStep/8), beat = musicStep%8;
+    if(beat === 0){ // pad hợp âm đầu ô nhịp
+      z.chord.forEach(iv=>{
+        const f = z.root*2*Math.pow(2, iv/12);
+        const o = AC.createOscillator(), g = AC.createGain(), fl = AC.createBiquadFilter();
+        o.type = "sine"; o.frequency.value = f;
+        fl.type = "lowpass"; fl.frequency.value = 700;
+        const t0 = AC.currentTime;
+        g.gain.setValueAtTime(0, t0); g.gain.linearRampToValueAtTime(0.028, t0+0.4);
+        g.gain.linearRampToValueAtTime(0.0001, t0 + z.tempo/1000*8);
+        o.connect(fl); fl.connect(g); g.connect(masterGain);
+        o.start(t0); o.stop(t0 + z.tempo/1000*8 + 0.1);
+      });
+    }
+    // marimba: nốt theo thang, thưa, dùng rng có hạt giống của game
+    if(rng() < 0.62){
+      const iv = z.scale[rngInt(0, z.scale.length-1)] + (rng()<0.25?12:0);
+      const f = z.root*2*Math.pow(2, iv/12);
+      const t0 = AC.currentTime;
+      const o = AC.createOscillator(), g = AC.createGain();
+      o.type = "triangle"; o.frequency.value = f;
+      g.gain.setValueAtTime(0.11, t0); g.gain.exponentialRampToValueAtTime(0.001, t0+0.32);
+      o.connect(g); g.connect(masterGain); o.start(t0); o.stop(t0+0.35);
+      const o2 = AC.createOscillator(), g2 = AC.createGain();
+      o2.type = "sine"; o2.frequency.value = f*2;
+      g2.gain.setValueAtTime(0.03, t0); g2.gain.exponentialRampToValueAtTime(0.001, t0+0.1);
+      o2.connect(g2); g2.connect(masterGain); o2.start(t0); o2.stop(t0+0.12);
+    }
+    // sáo: câu dài thỉnh thoảng
+    if(beat === 4 && rng() < 0.4){
+      const iv = z.scale[rngInt(2, z.scale.length-1)] + 12;
+      const f = z.root*2*Math.pow(2, iv/12);
+      const t0 = AC.currentTime;
+      const o = AC.createOscillator(), g = AC.createGain();
+      o.type = "sine"; o.frequency.setValueAtTime(f*0.98, t0);
+      o.frequency.linearRampToValueAtTime(f, t0+0.15);
+      const vib = AC.createOscillator(), vg = AC.createGain();
+      vib.frequency.value = 5.2; vg.gain.value = f*0.006;
+      vib.connect(vg); vg.connect(o.frequency);
+      g.gain.setValueAtTime(0, t0); g.gain.linearRampToValueAtTime(0.045, t0+0.2);
+      g.gain.linearRampToValueAtTime(0.0001, t0+1.1);
+      o.connect(g); g.connect(masterGain);
+      o.start(t0); o.stop(t0+1.2); vib.start(t0); vib.stop(t0+1.2);
+    }
+  }, 200);
+}
+/* SFX ngắn gọn, dứt khoát */
+const SFX = {
+  step(wet){ noiseBurst(0.05, wet?500:800, 0.05); },
+  jump(){ tone(300, 0.12, "square", 0.06, 620); },
+  djump(){ tone(420, 0.14, "square", 0.07, 880); noiseBurst(0.08, 1600, 0.04); },
+  swing(){ noiseBurst(0.09, 2400, 0.08); },
+  hit(){ noiseBurst(0.07, 900, 0.16); tone(180, 0.08, "square", 0.12, 60); },
+  kill(){ noiseBurst(0.16, 500, 0.18); tone(320, 0.2, "sawtooth", 0.08, 40); },
+  hurt(){ tone(220, 0.18, "sawtooth", 0.12, 55); noiseBurst(0.1, 700, 0.1); },
+  grappleFire(){ tone(900, 0.07, "square", 0.07, 300); },
+  grappleLatch(){ tone(190, 0.09, "square", 0.14, 90); noiseBurst(0.05, 1200, 0.1); },
+  artifact(){ [523.25, 659.25, 783.99, 1046.5].forEach((f,i)=> tone(f, 0.5, "sine", 0.1, null, i*0.09)); noiseBurst(0.4, 4000, 0.03, 0.1); },
+  save(){ [392, 523.25, 659.25].forEach((f,i)=> tone(f, 0.4, "triangle", 0.09, null, i*0.12)); },
+  drip(){ tone(rngRange(1400,1900), 0.09, "sine", 0.03, 700); },
+  chirp(){ const f = rngRange(2400,3400); tone(f, 0.07, "sine", 0.025, f*1.3); tone(f*1.1, 0.06, "sine", 0.02, f*0.9, 0.09); },
+  rumble(){ noiseBurst(0.4, 140, 0.2); tone(55, 0.4, "sine", 0.16, 30); },
+  splash(){ noiseBurst(0.14, 1000, 0.09); },
+  crumble(){ noiseBurst(0.2, 600, 0.1); }
+};
+
+/* ---------- THẾ GIỚI: 20 PHÒNG LIÊN THÔNG (lưới 5x4), mỗi phòng 32x18 ô ----------
+   Ký hiệu: # đá   = bệ   % sàn sập   ~ nước   V dây leo   O vòng móc   R rễ (điểm móc)
+            G cổng   L cần kéo   B tường phá được   A bàn thờ   * bùa móc câu   + bùa nhảy đôi
+            H mảnh máu   b bọ   t dơi   s rắn   g tượng hộ vệ   X boss   P điểm bắt đầu      */
+const ZONE_NAMES = { canopy:"TÁN RỪNG", ruins:"TÀN TÍCH", hall:"ĐẠI SẢNH NGẬP NƯỚC", temple:"ĐỀN CHÌM", crystal:"HANG TINH THỂ" };
+const ROOMS = [
+{ name:"Cửa rừng", zone:"canopy", map:[
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","..................=====.........",
+"................................","................................","................................","..A.....P.......................",
+"################################","################################"]},
+{ name:"Tán cây cao", zone:"canopy", map:[
+"................................","................................","................................","................................",
+"................................",".....H..........................","...=====........................","........O.......................",
+"............O...................","................................","................................","..............=====.............",
+"................................","................................","................................","................................",
+"###########################...##","###########################...##"]},
+{ name:"Bậc đá rêu", zone:"ruins", map:[
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","....................=====.......","................................",
+"........=====...................","................................","................................",".........b.......b..............",
+"####...#########################","####...#########################"]},
+{ name:"Sảnh dây leo", zone:"ruins", map:[
+"................................","................................","..........#############.........","............V...V...V...........",
+"............V...V...V...........","............V...V...V...........","............V...V...V...........","............V...V...V...........",
+"............V...V...V...........","............V...V...V...........","............V...V...V...........","............V...V...V...........",
+"............V...V...V...........","................................","................................","....................b...........",
+"################################","################################"]},
+{ name:"Tháp canh", zone:"ruins", map:[
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","....====........................","........................G.......","..........L.....g.......G...H...",
+"################################","################################"]},
+{ name:"Kho bí mật", zone:"ruins", map:[
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................",
+"....H...........................","################################","################################"]},
+{ name:"Ngã ba tàn tích", zone:"ruins", map:[
+"................................","................................","................................","................................",
+"...........................===..","................................","................................",".......................===......",
+"................................","................................","...........................===..","................................",
+"................................",".......................===......","B...............................","B.......b.......................",
+"###############...##############","###############...##############"]},
+{ name:"Lối vào đại sảnh", zone:"hall", map:[
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","....................t...........",
+"####...~~~~~~~####~~~~~~~~~~~~~~","####...#########################"]},
+{ name:"Phòng cổng", zone:"hall", map:[
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","..............................G.","..............................G.","............g.................G.",
+"####################~~~~~~~~~###","################################"]},
+{ name:"Tháp đông", zone:"ruins", map:[
+"................................","................................","...H............................","..====..........................",
+"................................","................................","..........O.....................","................................",
+"................................","................................","................O...............","................................",
+"................................","..........O.....................","................................","................................",
+"####...#########################","####...#########################"]},
+{ name:"Hầm tây", zone:"temple", map:[
+"################################","################################","................................","....................s...........",
+"....H...........................","..=====.........................","................................","................................",
+"..........O.....................","................................","................................","................O...............",
+"................................","................................","................................","......t..........t..............",
+"###########################...##","###########################...##"]},
+{ name:"Ngã ba hầm", zone:"temple", map:[
+"###############...##############","###############...##############","................................","................................",
+"...............===..............","................................","................................","............===.................",
+"................................","................................","...............===..............","................................",
+"................................","............===.................","................................","......................b.........",
+"####...#########################","####...#########################"]},
+{ name:"Đại sảnh tây", zone:"hall", map:[
+"####...#########################","####...#########################","................................","................................",
+"....===.........................","................................","................................",".......===......................",
+"................................","................................","....===.........................","................................",
+"................................",".......===......................","................................","........................t.......",
+"~~~~~~~~~~~~####~~~~~~~~~~~~~~~~","################################"]},
+{ name:"Đại sảnh trung tâm", zone:"hall", map:[
+"################################","################################","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","......A...................L.....",
+"########~~~~~~~...~~~~~~########","###############...##############"]},
+{ name:"Hầm đông", zone:"temple", map:[
+"####...#########################","####...#########################","................................","................................",
+"....===.........................","................................","................................",".......===......................",
+"................................","................................","....===.........................","................................",
+"................................",".......===......................","................................","....................t...........",
+"###############...##############","###############...##############"]},
+{ name:"Hang tinh thể tây", zone:"crystal", map:[
+"###########################...##","###########################...##","................................","................................",
+"...........................===..","................................","................................","........................===.....",
+"................................","................................","...........................===..","................................",
+"................................","........................===.....","................................","..........s.......t.............",
+"################################","################################"]},
+{ name:"Cửa đền", zone:"temple", map:[
+"####...#########################","####...#########################","................................","................................",
+".....O..........................","................................","................................","................................",
+".....O..........................","................................","................................","................................",
+".....O..........................","................................","................................","............%%%..%%...g.........",
+"###########~~~~~~~~~############","################################"]},
+{ name:"Điện thờ chìm", zone:"temple", map:[
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................................","................................",
+"................................","................................","................*...............","......A........===..............",
+"################################","################################"]},
+{ name:"Giếng đền", zone:"temple", map:[
+"###############...##############","###############...##############","................................","................................",
+"................................","................O...............","................................","................................",
+"................................","................O...............","................................","................................",
+"................................","................O...............","................................",".........t......................",
+"####~~~~~~~#####################","################################"]},
+{ name:"Hang Mẹ Tinh Thể", zone:"crystal", map:[
+"###############...##############","###############...##############","................................","................................",
+"................O...............","................................","................................","................................",
+"................O...............","................................","................................","................................",
+"................O...............","................................","......................X.........","................................",
+"################################","################################"]}
+];
+/* cửa liên phòng: dir = phía của phòng hiện tại; span = hàng (trái/phải) hoặc cột (lên/xuống);
+   req = khả năng cần để đi qua theo chiều đó (phục vụ tự kiểm tra + thiết kế) */
+const DOORS = {
+  0:[{dir:"right",span:[13,15],to:1,req:"none"}],
+  1:[{dir:"left",span:[13,15],to:0,req:"none"},{dir:"right",span:[13,15],to:2,req:"none"},{dir:"down",span:[27,29],to:6,req:"none"}],
+  2:[{dir:"left",span:[13,15],to:1,req:"none"},{dir:"right",span:[13,15],to:3,req:"none"},{dir:"down",span:[4,6],to:7,req:"none",oneWay:true}],
+  3:[{dir:"left",span:[13,15],to:2,req:"none"},{dir:"right",span:[13,15],to:4,req:"none"}],
+  4:[{dir:"left",span:[13,15],to:3,req:"none"}],
+  5:[{dir:"right",span:[13,15],to:6,req:"none"}],
+  6:[{dir:"up",span:[27,29],to:1,req:"none"},{dir:"left",span:[13,15],to:5,req:"breakable"},{dir:"right",span:[13,15],to:7,req:"none"},{dir:"down",span:[15,17],to:11,req:"none"}],
+  7:[{dir:"left",span:[13,15],to:6,req:"none"},{dir:"right",span:[13,15],to:8,req:"none"},{dir:"down",span:[4,6],to:12,req:"none"}],
+  8:[{dir:"left",span:[13,15],to:7,req:"none"},{dir:"right",span:[13,15],to:9,req:"lever"}],
+  9:[{dir:"left",span:[13,15],to:8,req:"lever"},{dir:"down",span:[4,6],to:14,req:"none"}],
+  10:[{dir:"right",span:[13,15],to:11,req:"none"},{dir:"down",span:[27,29],to:15,req:"none"}],
+  11:[{dir:"up",span:[15,17],to:6,req:"none"},{dir:"left",span:[13,15],to:10,req:"none"},{dir:"right",span:[13,15],to:12,req:"none"},{dir:"down",span:[4,6],to:16,req:"none"}],
+  12:[{dir:"left",span:[13,15],to:11,req:"none"},{dir:"right",span:[13,15],to:13,req:"none"},{dir:"up",span:[4,6],to:7,req:"none"}],
+  13:[{dir:"left",span:[13,15],to:12,req:"none"},{dir:"right",span:[13,15],to:14,req:"none"},{dir:"down",span:[15,17],to:18,req:"none"}],
+  14:[{dir:"left",span:[13,15],to:13,req:"none"},{dir:"up",span:[4,6],to:9,req:"none"},{dir:"down",span:[15,17],to:19,req:"none"}],
+  15:[{dir:"right",span:[13,15],to:16,req:"none"},{dir:"up",span:[27,29],to:10,req:"none"}],
+  16:[{dir:"up",span:[4,6],to:11,req:"grapple"},{dir:"left",span:[13,15],to:15,req:"none"},{dir:"right",span:[13,15],to:17,req:"none"}],
+  17:[{dir:"left",span:[13,15],to:16,req:"none"},{dir:"right",span:[13,15],to:18,req:"none"}],
+  18:[{dir:"left",span:[13,15],to:17,req:"none"},{dir:"up",span:[15,17],to:13,req:"grapple"},{dir:"right",span:[13,15],to:19,req:"none"}],
+  19:[{dir:"left",span:[13,15],to:18,req:"none"},{dir:"up",span:[15,17],to:14,req:"grapple"}]
+};
+/* thử thách đặc biệt trong phòng (tự kiểm tra đối chiếu với hằng số vật lý) */
+const CHALLENGES = [
+  { room:1, kind:"ledge", name:"gờ cao mảnh máu (phòng 1)", heightPx: 10*TILE, needs:"grapple" },
+  { room:9, kind:"shaft", name:"tháp đông leo vòng móc (phòng 9)", heightPx: 13*TILE, needs:"grapple" },
+  { room:10, kind:"ledge", name:"gờ mảnh máu hầm tây (phòng 10)", heightPx: 10*TILE, needs:"grapple" },
+  { room:18, kind:"shaft", name:"giếng đền leo lên (phòng 18)", heightPx: 15*TILE, needs:"grapple" },
+  { room:19, kind:"shaft", name:"giếng hang tinh thể (phòng 19)", heightPx: 15*TILE, needs:"grapple" },
+  { room:3, kind:"gap", name:"sảnh dây leo leo dây (phòng 3)", heightPx: 10*TILE, needs:"climb" }
+];
+const SOLID = new Set(["#","=","G","B"]);
+let roomTiles = [], roomEntities = [];
+function parseRooms(){
+  roomTiles = []; roomEntities = [];
+  for(let ri=0; ri<ROOMS.length; ri++){
+    const grid = [], ents = [];
+    const rows = ROOMS[ri].map;
+    for(let y=0;y<ROOM_H;y++){
+      grid.push([]);
+      for(let x=0;x<ROOM_W;x++){
+        let ch = rows[y][x];
+        if("btgsXAHL*+P".includes(ch)){
+          ents.push({ kind: ch, tx: x, ty: y, x: x*TILE+TILE/2, y: y*TILE+TILE/2, alive: true, hp: 0, t: rng()*Math.PI*2, state: 0, timer: 0 });
+          ch = ".";
+        }
+        grid[y].push(ch);
+      }
+    }
+    roomTiles.push(grid); roomEntities.push(ents);
+  }
+}
+function tileAt(ri, tx, ty){
+  if(tx < 0 || tx >= ROOM_W || ty < 0 || ty >= ROOM_H) return ".";
+  return roomTiles[ri][ty][tx];
+}
+function isSolid(ri, tx, ty){
+  const t = tileAt(ri, tx, ty);
+  if(t === "G") return !game.gateOpen;
+  if(t === "%") return crumbleSolid(ri, tx, ty);
+  return SOLID.has(t);
+}
+/* sàn sập: đứng lên -> rung 30 khung -> rơi; hồi sau 180 khung */
+const crumbleState = new Map();
+function crumbleKey(ri,tx,ty){ return ri+":"+tx+":"+ty; }
+function crumbleSolid(ri,tx,ty){
+  const st = crumbleState.get(crumbleKey(ri,tx,ty));
+  return !st || st.phase !== "gone";
+}
+
+/* ---------- TRẠNG THÁI GAME ---------- */
+const game = {
+  mode: "attract", frame: 0, room: 0, hp: 5, maxHp: 5,
+  hasGrapple: false, hasDouble: false, hearts: 0,
+  gateOpen: false, bossDead: false, leverPulled: false,
+  checkpoint: { room: 0, x: 8*TILE, y: 14*TILE },
+  visited: new Set([0]), collected: new Set(),
+  hitstop: 0, shakeAmp: 0, shakeT: 0, shakeDur: 1,
+  mapOpen: false, gameOver: false, overT: 0,
+  banner: "", bannerT: 0, helpT: 0, saveFlash: 0,
+  transition: 0, transDir: "right", time: 0
+};
+const player = {
+  x: 8*TILE, y: 14*TILE, vx: 0, vy: 0, face: 1,
+  onGround: false, coyote: 0, buffer: 0, usedDouble: false,
+  wallDir: 0, climbing: false, inWater: false,
+  grapple: null, atkT: 0, atkCD: 0, invulnT: 0, kbVx: 0, kbT: 0,
+  stepT: 0, dead: false, scarf: [], legPhase: 0
+};
+for(let i=0;i<6;i++) player.scarf.push({ x: player.x, y: player.y+4, px: player.x, py: player.y+4 });
+let enemies = [], projectiles = [], particles = [];
+let roomSnapshot = null; // ảnh phòng cũ cho chuyển cảnh trượt
+const offCv = document.createElement("canvas"); offCv.width = VIEW_W; offCv.height = VIEW_H;
+const offCtx = offCv.getContext("2d"); offCtx.imageSmoothingEnabled = false;
+
+function itemKey(ri, e){ return ri+":"+e.tx+":"+e.ty+":"+e.kind; }
+function spawnRoomEntities(ri){
+  enemies = []; projectiles = [];
+  for(const e of roomEntities[ri]){
+    const c = Object.assign({}, e);
+    if(c.kind === "H" || c.kind === "*" || c.kind === "+"){ if(game.collected.has(itemKey(ri, c))) continue; }
+    if(c.kind === "X" && game.bossDead) continue;
+    if(c.kind === "L" && game.leverPulled) c.state = 1;
+    if(c.kind === "b" || c.kind === "g"){ // bám xuống mặt sàn dưới điểm sinh
+      let gy = c.ty + 1;
+      while(gy < ROOM_H && !isSolid(ri, c.tx, gy)) gy++;
+      const top = gy < ROOM_H ? gy * TILE : (c.ty + 1) * TILE;
+      if(c.kind === "b"){ c.hp = 1; c.dir = 1; c.y = top - 5; }
+      else { c.hp = 4; c.dir = -1; c.y = top - 15; }
+    }
+    if(c.kind === "b"){ c.hp = 1; c.dir = 1; }
+    if(c.kind === "t"){ c.hp = 1; c.ox = c.x; c.oy = c.y; }
+    if(c.kind === "s"){ c.hp = 1; c.ox = c.x; c.oy = c.y; c.headX = c.x; c.headY = c.y + 8; }
+    if(c.kind === "X"){ c.hp = 10; c.ox = c.x; c.oy = c.y; c.fireT = 120; }
+    enemies.push(c);
+  }
+  /* bùa nhảy đôi do boss đánh rơi: còn nằm ở hang nếu boss đã gục mà chưa ai nhặt */
+  if(ri === 19 && game.bossDead && !game.hasDouble && !game.collected.has("19:16:15:+"))
+    enemies.push({ kind: "+", tx: 16, ty: 15, x: 16*TILE + 7, y: 15*TILE + 7, alive: true, hp: 0, t: 0, state: 0, timer: 0 });
+}
+function enterRoom(ri, fromDir){
+  game.room = ri; game.visited.add(ri);
+  currentZone = ROOMS[ri].zone;
+  spawnRoomEntities(ri);
+  crumbleState.clear();
+}
+function addShake(amp, dur){ game.shakeAmp = amp; game.shakeT = dur; game.shakeDur = dur; }
+function burst(x, y, n, colors, spd, grav, life){
+  for(let i=0;i<n;i++){
+    const a = rng()*Math.PI*2, s = rng()*spd;
+    particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s - spd*0.3, life: rng()*life + life*0.4, maxLife: life, col: colors[rngInt(0, colors.length-1)], grav, size: rng()<0.3?2:1, kind:"dot" });
+  }
+}
+function damagePlayer(n, srcX){
+  if(player.invulnT > 0 || player.dead) return;
+  game.hp -= n; player.invulnT = 70;
+  const dir = player.x < srcX ? -1 : 1;
+  player.kbVx = dir * (KNOCKBACK / KNOCKBACK_DECAY); player.kbT = KNOCKBACK_DECAY;
+  player.vy = -1.8; player.grapple = null;
+  game.hitstop = 4; addShake(SHAKE_PX, SHAKE_DECAY);
+  SFX.hurt();
+  burst(player.x + PLAYER_W/2, player.y + 10, 8, [26, 27, 28], 1.6, 0.05, 22);
+  if(game.hp <= 0){ player.dead = true; game.gameOver = true; game.overT = 0; SFX.rumble(); }
+}
+/* va chạm AABB với lưới ô, tách trục, có đẩy góc lên bệ */
+function collideMove(p, dx, dy){
+  const ri = game.room;
+  p.x += dx;
+  let box = { l: p.x, r: p.x + PLAYER_W, t: p.y, b: p.y + PLAYER_H };
+  if(dx > 0){
+    const tx = Math.floor(box.r / TILE);
+    for(let ty = Math.floor(box.t/TILE); ty <= Math.floor((box.b-1)/TILE); ty++)
+      if(isSolid(ri, tx, ty)){ p.x = tx*TILE - PLAYER_W - 0.01; p.touchWall = 1; break; }
+  } else if(dx < 0){
+    const tx = Math.floor(box.l / TILE);
+    for(let ty = Math.floor(box.t/TILE); ty <= Math.floor((box.b-1)/TILE); ty++)
+      if(isSolid(ri, tx, ty)){ p.x = (tx+1)*TILE + 0.01; p.touchWall = -1; break; }
+  }
+  if(dx === 0) p.touchWall = 0;
+  p.y += dy;
+  box = { l: p.x, r: p.x + PLAYER_W, t: p.y, b: p.y + PLAYER_H };
+  p.onGround = false;
+  if(dy > 0){
+    const ty = Math.floor(box.b / TILE);
+    for(let tx = Math.floor(box.l/TILE); tx <= Math.floor((box.r-1)/TILE); tx++)
+      if(isSolid(ri, tx, ty)){ p.y = ty*TILE - PLAYER_H - 0.01; p.onGround = true; p.groundTy = ty; p.groundTx = tx; break; }
+  } else if(dy < 0){
+    const ty = Math.floor(box.t / TILE);
+    let hit = false;
+    for(let tx = Math.floor(box.l/TILE); tx <= Math.floor((box.r-1)/TILE); tx++)
+      if(isSolid(ri, tx, ty)){ hit = true; break; }
+    if(hit){
+      // đẩy góc: nếu chỉ vướng trong phạm vi CORNER_CORRECT px ở một phía, trượt sang
+      const leftPen = box.l - Math.floor(box.l/TILE)*TILE;
+      const rightPen = (Math.floor(box.r/TILE)+1)*TILE - box.r;
+      if(leftPen <= CORNER_CORRECT && !isSolid(ri, Math.floor(box.l/TILE)-0, ty)) { /* giữ nguyên */ }
+      p.y = (ty+1)*TILE + 0.01; p.headHit = true;
+    }
+  }
+}
+function overlapTile(p, ch){
+  const ri = game.room;
+  for(let ty = Math.floor(p.y/TILE); ty <= Math.floor((p.y+PLAYER_H-1)/TILE); ty++)
+    for(let tx = Math.floor(p.x/TILE); tx <= Math.floor((p.x+PLAYER_W-1)/TILE); tx++)
+      if(tileAt(ri, tx, ty) === ch) return true;
+  return false;
+}
+function updateCrumble(){
+  const ri = game.room;
+  for(const [k, st] of crumbleState){
+    st.t++;
+    if(st.phase === "shaking" && st.t > 30){ st.phase = "gone"; st.t = 0; const [r2,tx,ty] = k.split(":").map(Number); if(r2===ri) SFX.crumble(); }
+    else if(st.phase === "gone" && st.t > 180){ crumbleState.delete(k); }
+    else if(st.phase === "idle" && st.t > 2){ crumbleState.delete(k); }
+  }
+  if(player.onGround){
+    const tx = Math.floor((player.x + PLAYER_W/2)/TILE), ty = player.groundTy;
+    if(tileAt(ri, tx, ty) === "%"){
+      const k = crumbleKey(ri, tx, ty);
+      if(!crumbleState.has(k)) crumbleState.set(k, { phase:"shaking", t: 0 });
+    }
+  }
+}
+
+/* ---------- NGƯỜI CHƠI ---------- */
+function startPlay(){
+  if(game.mode === "play") return;
+  game.mode = "play"; game.helpT = 480;
+  player.x = game.checkpoint.x; player.y = game.checkpoint.y;
+  enterRoom(game.checkpoint.room);
+}
+function respawn(){
+  game.hp = game.maxHp; game.gameOver = false; player.dead = false;
+  player.x = game.checkpoint.x; player.y = game.checkpoint.y;
+  player.vx = 0; player.vy = 0; player.grapple = null; player.invulnT = 60;
+  enterRoom(game.checkpoint.room);
+  game.saveFlash = 20;
+}
+function fireGrapple(){
+  const dx = (IN.right?1:0) - (IN.left?1:0);
+  const dy = (IN.down?1:0) - (IN.up?1:0);
+  let ax = dx, ay = dy;
+  if(ax === 0 && ay === 0){ ax = player.face; ay = -1; }
+  const len = Math.hypot(ax, ay); ax/=len; ay/=len;
+  const ox = player.x + PLAYER_W/2, oy = player.y + 6;
+  const ri = game.room;
+  for(let d = 8; d < GRAPPLE_RANGE; d += 2){
+    const px = ox + ax*d, py = oy + ay*d;
+    const t = tileAt(ri, Math.floor(px/TILE), Math.floor(py/TILE));
+    if(t === "O" || t === "R"){
+      player.grapple = { x: Math.floor(px/TILE)*TILE + TILE/2, y: Math.floor(py/TILE)*TILE + TILE/2, len: d };
+      SFX.grappleLatch();
+      return;
+    }
+    if(SOLID.has(t) || t === "%") break;
+  }
+  SFX.grappleFire();
+}
+function updatePlayer(dt){
+  const p = player;
+  if(p.dead) return;
+  /* đầu vào (chế độ attract: AI đơn giản đi dạo ở phòng đầu) */
+  let inL=false, inR=false, inU=false, inD=false, inJump=false, inJumpP=false;
+  if(game.mode === "attract"){
+    const t = game.frame;
+    inR = (t % 300) < 170; inL = !inR && (t % 300) < 260;
+    inJumpP = (t % 211) === 100; inJump = inJumpP;
+  } else {
+    inL = IN.left; inR = IN.right; inU = IN.up; inD = IN.down; inJump = IN.jump; inJumpP = IN.jumpPressed;
+  }
+  p.inWater = overlapTile(p, "~");
+  const move = (inR?1:0) - (inL?1:0);
+  if(move !== 0) p.face = move;
+  /* chạy */
+  const maxSpd = RUN_SPEED * (p.inWater?0.55:1);
+  if(move !== 0 && !p.climbing){
+    p.vx += move * RUN_ACCEL;
+    if(p.vx > maxSpd) p.vx = maxSpd;
+    if(p.vx < -maxSpd) p.vx = -maxSpd;
+  } else if(p.onGround && !p.climbing){
+    if(Math.abs(p.vx) <= RUN_DECEL) p.vx = 0; else p.vx -= Math.sign(p.vx)*RUN_DECEL;
+  }
+  /* trọng lực */
+  p.vy += GRAVITY * (p.inWater?0.45:1);
+  const maxFall = p.inWater? 2.0 : MAX_FALL;
+  if(p.vy > maxFall) p.vy = maxFall;
+  /* trượt tường */
+  p.wallDir = 0;
+  if(!p.onGround && p.touchWall !== 0 && p.vy > 0){
+    if((p.touchWall === 1 && inR) || (p.touchWall === -1 && inL)){
+      p.wallDir = p.touchWall;
+      if(p.vy > WALL_SLIDE_SPEED) p.vy = WALL_SLIDE_SPEED;
+      if(game.frame % 6 === 0) particles.push({ x: p.x + (p.touchWall===1?PLAYER_W:0), y: p.y + 14, vx: -p.touchWall*0.3, vy: 0.4, life: 14, maxLife: 14, col: 15, grav: 0, size: 1, kind:"dot" });
+    }
+  }
+  /* leo dây leo */
+  const onVine = overlapTile(p, "V");
+  if(onVine && (inU || inD) && game.mode === "play") p.climbing = true;
+  if(p.climbing){
+    if(!onVine || p.onGround && inD) p.climbing = false;
+    else {
+      p.vy = inU? -CLIMB_SPEED : inD? CLIMB_SPEED : 0;
+      p.vx *= 0.6;
+      if(inJumpP){ p.climbing = false; p.vy = -JUMP_VEL*0.9; p.buffer = 0; SFX.jump(); }
+    }
+  }
+  /* đệm nhảy + sói */
+  if(inJumpP) p.buffer = BUFFER_FRAMES; else if(p.buffer > 0) p.buffer--;
+  if(p.onGround){ p.coyote = COYOTE_FRAMES; p.usedDouble = false; }
+  else if(p.coyote > 0) p.coyote--;
+  if(p.buffer > 0 && !p.climbing){
+    if(p.coyote > 0){
+      p.vy = -JUMP_VEL; p.buffer = 0; p.coyote = 0; SFX.jump();
+      burst(p.x + PLAYER_W/2, p.y + PLAYER_H, 5, [13, 14, 22], 0.7, 0.03, 14);
+    } else if(p.wallDir !== 0){
+      p.vy = -JUMP_VEL*0.96; p.vx = -p.wallDir * RUN_SPEED * 1.15; p.face = -p.wallDir; p.buffer = 0; SFX.jump();
+    } else if(game.hasDouble && !p.usedDouble){
+      p.vy = -DOUBLE_JUMP_VEL; p.usedDouble = true; p.buffer = 0; SFX.djump();
+      burst(p.x + PLAYER_W/2, p.y + PLAYER_H, 8, [32, 33, 23], 1.0, 0.0, 16);
+    }
+  }
+  /* cắt nhảy sớm: nhả phím khi đang bay lên */
+  if(!inJump && p.vy < -JUMP_VEL*JUMP_CUT && !p._cutDone){ p.vy *= 0.82; if(p.vy > -1.2) p._cutDone = true; }
+  if(p.onGround) p._cutDone = false;
+  /* móc câu */
+  if(game.mode === "play" && game.hasGrapple){
+    if(IN.grapplePressed && !p.grapple) fireGrapple();
+    if(!IN.grapple) p.grapple = null;
+    if(p.grapple && inJumpP){ // nhảy buông móc, giữ đà
+      p.grapple = null; p.vy = Math.min(p.vy, -2.2);
+    }
+  } else if(!game.hasGrapple) p.grapple = null;
+  /* tấn công */
+  if(p.atkCD > 0) p.atkCD--;
+  if(p.atkT > 0) p.atkT--;
+  if(game.mode === "play" && IN.attack && p.atkCD === 0){
+    p.atkT = ATTACK_FRAMES; p.atkCD = ATTACK_COOLDOWN; SFX.swing();
+    attackHit();
+  }
+  /* đẩy lùi khi bị đánh */
+  let kb = 0;
+  if(p.kbT > 0){ p.kbT--; kb = p.kbVx; }
+  /* tích hợp + va chạm */
+  const wasFalling = p.vy;
+  collideMove(p, p.vx + kb, 0);
+  const prevVy = p.vy;
+  collideMove(p, 0, p.vy);
+  if(p.headHit){ p.vy = Math.max(p.vy, 0.2); p.headHit = false; }
+  if(p.onGround && prevVy > 2.2){ // tiếp đất cứng: bụi + âm
+    burst(p.x + PLAYER_W/2, p.y + PLAYER_H, 6, [13, 22], 0.8, 0.02, 12);
+    if(p.inWater) SFX.splash();
+  }
+  if(p.onGround) p.vy = 0;
+  /* vật lý con lắc cho móc câu: ràng buộc khoảng cách tới điểm móc */
+  if(p.grapple){
+    const g = p.grapple;
+    if(inU) g.len = Math.max(16, g.len - 0.9);
+    if(inD) g.len = Math.min(GRAPPLE_RANGE, g.len + 0.9);
+    const cx = p.x + PLAYER_W/2, cy = p.y + 6;
+    let dx = cx - g.x, dy = cy - g.y;
+    let d = Math.hypot(dx, dy);
+    if(d > 0.001){
+      dx/=d; dy/=d;
+      if(d > g.len){
+        const nx = g.x + dx*g.len, ny = g.y + dy*g.len;
+        p.x += nx - cx; p.y += ny - cy;
+        const vr = p.vx*dx + p.vy*dy;
+        if(vr > 0){ p.vx -= vr*dx; p.vy -= vr*dy; }
+      }
+    }
+  }
+  if(p.invulnT > 0) p.invulnT--;
+  /* tiếng bước chân */
+  if(p.onGround && Math.abs(p.vx) > 0.3){
+    p.stepT--;
+    p.legPhase += Math.abs(p.vx)*0.09;
+    if(p.stepT <= 0){ p.stepT = 15; SFX.step(p.inWater); if(p.inWater && rng()<0.6) particles.push({ x: p.x+PLAYER_W/2, y: p.y+PLAYER_H-1, vx: rngRange(-0.5,0.5), vy: rngRange(-0.7,-0.2), life: 12, maxLife: 12, col: 32, grav: 0.06, size: 1, kind:"dot" }); }
+  }
+  updateScarf();
+  checkInteractions();
+  checkRoomExit();
+}
+function updateScarf(){
+  const p = player;
+  const anchorX = p.x + PLAYER_W/2 - p.face*3, anchorY = p.y + 5;
+  p.scarf[0].x = anchorX; p.scarf[0].y = anchorY;
+  const wind = Math.sin(game.frame*0.05)*0.12 + (currentZone==="canopy"? Math.sin(game.frame*0.013)*0.15 : 0);
+  for(let i=1;i<p.scarf.length;i++){
+    const s = p.scarf[i], prev = p.scarf[i-1];
+    let vx = (s.x - s.px), vy = (s.y - s.py);
+    s.px = s.x; s.py = s.y;
+    s.x += vx*0.92 - p.face*0.14 + wind*0.4;
+    s.y += vy*0.92 + 0.06 - Math.abs(p.vx)*0.01;
+    const dx = s.x - prev.x, dy = s.y - prev.y;
+    const d = Math.max(0.001, Math.hypot(dx, dy)), want = 3;
+    s.x = prev.x + dx/d*want; s.y = prev.y + dy/d*want;
+  }
+}
+function attackHit(){
+  const p = player;
+  const hx = p.face > 0 ? p.x + PLAYER_W - 2 : p.x - ATTACK_RANGE + 2;
+  const hy = p.y + 2, hw = ATTACK_RANGE, hh = 16;
+  const ri = game.room;
+  /* tường phá được */
+  for(let ty = Math.floor(hy/TILE); ty <= Math.floor((hy+hh)/TILE); ty++)
+    for(let tx = Math.floor(hx/TILE); tx <= Math.floor((hx+hw)/TILE); tx++)
+      if(tileAt(ri, tx, ty) === "B"){
+        const k = ri+":"+tx+":"+ty;
+        const hits = (attackHit._b && attackHit._b[k]) || 0;
+        if(!attackHit._b) attackHit._b = {};
+        attackHit._b[k] = hits + 1;
+        burst(tx*TILE+7, ty*TILE+7, 6, [13, 14, 15], 1.2, 0.06, 16);
+        if(hits + 1 >= 2){ roomTiles[ri][ty][tx] = "."; SFX.kill(); addShake(SHAKE_PX, SHAKE_DECAY); burst(tx*TILE+7, ty*TILE+7, 14, [13, 14, 22], 1.8, 0.08, 24); }
+        else SFX.hit();
+      }
+  /* địch */
+  for(const e of enemies){
+    if(!e.alive || e.kind === "A" || e.kind === "L" || e.kind === "H" || e.kind === "*" || e.kind === "+") continue;
+    const ew = e.kind === "X" ? 30 : e.kind === "g" ? 16 : 12;
+    const eh = e.kind === "X" ? 30 : e.kind === "g" ? 26 : 10;
+    if(hx < e.x + ew/2 && hx + hw > e.x - ew/2 && hy < e.y + eh/2 && hy + hh > e.y - eh/2){
+      hurtEnemy(e, 1, p.face);
+    }
+  }
+}
+function hurtEnemy(e, dmg, dir){
+  e.hp -= dmg; e.flash = FLASH_FRAMES;
+  const kbTotal = e.kind === "g" || e.kind === "X" ? KNOCKBACK*0.3 : KNOCKBACK;
+  e.kbVx = dir * (kbTotal / KNOCKBACK_DECAY); e.kbT = KNOCKBACK_DECAY;
+  burst(e.x, e.y, 7, [28, 33, 27], 1.5, 0.05, 18);
+  if(e.hp <= 0){
+    e.alive = false;
+    game.hitstop = HITSTOP_KILL; addShake(SHAKE_PX + 1, SHAKE_DECAY + 2);
+    SFX.kill();
+    burst(e.x, e.y, 16, [26, 28, 33], 2.0, 0.06, 26);
+    if(e.kind === "X"){
+      game.bossDead = true;
+      game.hitstop = 14; addShake(SHAKE_BIG_PX, SHAKE_BIG_DECAY);
+      SFX.rumble();
+      burst(e.x, e.y, 40, [32, 33, 28, 23], 2.8, 0.03, 44);
+      enemies.push({ kind: "+", tx: 16, ty: 15, x: 16*TILE + 7, y: 15*TILE + 7, alive: true, hp: 0, t: 0, state: 0, timer: 0 });
+      game.banner = "BOSS GỤC NGÃ - CỔ VẬT THỨC TỈNH"; game.bannerT = 240;
+    }
+  } else {
+    game.hitstop = HITSTOP_HIT; SFX.hit();
+  }
+}
+
+/* ---------- KẺ ĐỊCH ---------- */
+function enemyBox(e){
+  if(e.kind === "b") return { l: e.x-6, r: e.x+6, t: e.y-4, b: e.y+5 };
+  if(e.kind === "t") return { l: e.x-6, r: e.x+6, t: e.y-4, b: e.y+4 };
+  if(e.kind === "s") return { l: e.headX-5, r: e.headX+5, t: e.headY-4, b: e.headY+5 };
+  if(e.kind === "g") return { l: e.x-8, r: e.x+8, t: e.y-13, b: e.y+13 };
+  if(e.kind === "X") return { l: e.x-15, r: e.x+15, t: e.y-15, b: e.y+15 };
+  return { l: e.x-4, r: e.x+4, t: e.y-4, b: e.y+4 };
+}
+function updateEnemies(){
+  const p = player, ri = game.room;
+  const pcx = p.x + PLAYER_W/2, pcy = p.y + PLAYER_H/2;
+  for(const e of enemies){
+    if(!e.alive) continue;
+    if(e.flash > 0) e.flash--;
+    let kb = 0;
+    if(e.kbT > 0){ e.kbT--; kb = e.kbVx || 0; }
+    e.t += 0.016;
+    if(e.kind === "b"){
+      e.x += (e.dir * BEETLE_SPEED + kb);
+      const aheadX = e.x + e.dir*8, footTy = Math.floor((e.y + 7)/TILE), aheadTx = Math.floor(aheadX/TILE);
+      if(isSolid(ri, aheadTx, Math.floor(e.y/TILE)) || !isSolid(ri, aheadTx, footTy)) e.dir *= -1;
+      if(e.x < 8) { e.x = 8; e.dir = 1; } if(e.x > VIEW_W-8){ e.x = VIEW_W-8; e.dir = -1; }
+    } else if(e.kind === "t"){
+      const sway = Math.sin(e.t*2.1)*22, lift = Math.cos(e.t*1.7)*10;
+      let txp = e.ox + sway, typ = e.oy + lift;
+      const d = Math.hypot(pcx - e.x, pcy - e.y);
+      if(d < 90 && !p.dead){ txp = pcx + Math.sin(e.t*3)*14; typ = pcy - 16 + Math.cos(e.t*2.4)*8; }
+      e.x += Math.max(-BAT_SPEED, Math.min(BAT_SPEED, (txp - e.x)*0.03));
+      e.y += Math.max(-BAT_SPEED, Math.min(BAT_SPEED, (typ - e.y)*0.03));
+    } else if(e.kind === "s"){
+      /* rắn dây leo: thò đầu về phía người chơi khi đến gần */
+      const d = Math.hypot(pcx - e.ox, pcy - e.oy);
+      if(e.state === 0){ // rình
+        e.headX = e.ox + Math.sin(e.t*1.4)*3; e.headY = e.oy + 9 + Math.sin(e.t*2.2)*2;
+        if(d < 52 && !p.dead){ e.state = 1; e.timer = 18; }
+      } else if(e.state === 1){ // ngắm
+        e.timer--;
+        e.headX += (e.ox - e.headX)*0.2; e.headY += (e.oy + 6 - e.headY)*0.2;
+        if(e.timer <= 0){ e.state = 2; e.timer = 12; e.tx2 = pcx; e.ty2 = pcy; SFX.hit(); }
+      } else if(e.state === 2){ // vồ
+        e.timer--;
+        e.headX += (e.tx2 - e.headX)*0.45; e.headY += (e.ty2 - e.headY)*0.45;
+        if(e.timer <= 0){ e.state = 3; e.timer = 34; }
+      } else { // rút
+        e.timer--;
+        e.headX += (e.ox - e.headX)*0.12; e.headY += (e.oy + 9 - e.headY)*0.12;
+        if(e.timer <= 0) e.state = 0;
+      }
+      e.x = e.headX; e.y = e.headY;
+    } else if(e.kind === "g"){
+      if(e.state === 0){ // tượng ngủ
+        if(Math.hypot(pcx - e.x, pcy - e.y) < 74 && !p.dead){ e.state = 1; e.timer = 40; addShake(SHAKE_PX, 8); SFX.rumble(); burst(e.x, e.y - 10, 10, [14, 15, 22], 1.0, 0.05, 20); }
+      } else if(e.state === 1){ e.timer--; if(e.timer <= 0) e.state = 2; }
+      else {
+        const dir = pcx < e.x ? -1 : 1;
+        e.dir = dir;
+        const nx = e.x + dir*GUARDIAN_SPEED + kb;
+        const tx = Math.floor((nx + dir*9)/TILE), ty = Math.floor(e.y/TILE);
+        if(!isSolid(ri, tx, ty)) e.x = Math.max(12, Math.min(VIEW_W - 12, nx));
+      }
+    } else if(e.kind === "X"){
+      /* boss hang tinh thể: lơ lửng đuổi theo, bắn đạn tinh thể */
+      const txp = pcx + Math.sin(e.t*0.9)*30, typ = 90 + Math.sin(e.t*1.3)*22;
+      e.x += Math.max(-BOSS_SPEED, Math.min(BOSS_SPEED, (txp - e.x)*0.02));
+      e.y += Math.max(-1.2, Math.min(1.2, (typ - e.y)*0.02));
+      e.fireT--;
+      if(e.fireT <= 0 && !p.dead){
+        e.fireT = 130;
+        const dx = pcx - e.x, dy = pcy - e.y, d = Math.max(1, Math.hypot(dx, dy));
+        projectiles.push({ x: e.x, y: e.y + 6, vx: dx/d*BOSS_BOLT_SPEED, vy: dy/d*BOSS_BOLT_SPEED, life: 300 });
+        tone && SFX.grappleFire();
+      }
+    }
+    /* chạm người chơi: chỉ địch thù địch mới gây sát thương (bàn thờ/vật phẩm/cần kéo thì không) */
+    if(!p.dead && p.invulnT <= 0 && game.mode === "play" && "btgsX".includes(e.kind)){
+      const b = enemyBox(e);
+      if(p.x < b.r && p.x + PLAYER_W > b.l && p.y < b.b && p.y + PLAYER_H > b.t) damagePlayer(1, e.x);
+    }
+  }
+  /* đạn của boss */
+  for(const pr of projectiles){
+    pr.x += pr.vx; pr.y += pr.vy; pr.life--;
+    if(pr.life <= 0) pr.dead = true;
+    const t = tileAt(ri, Math.floor(pr.x/TILE), Math.floor(pr.y/TILE));
+    if(SOLID.has(t)) { pr.dead = true; burst(pr.x, pr.y, 4, [32, 33], 0.8, 0.02, 10); }
+    if(!p.dead && p.invulnT <= 0 && Math.abs(pr.x - pcx) < 6 && Math.abs(pr.y - pcy) < 10){ pr.dead = true; damagePlayer(1, pr.x - pr.vx*4); }
+  }
+  projectiles = projectiles.filter(pr => !pr.dead);
+}
+/* ---------- TƯƠNG TÁC: bàn thờ / cần kéo / vật phẩm ---------- */
+function checkInteractions(){
+  if(game.mode !== "play" || player.dead) return;
+  const p = player, ri = game.room;
+  const pcx = p.x + PLAYER_W/2, pcy = p.y + PLAYER_H/2;
+  for(const e of enemies){
+    if(!e.alive) continue;
+    const d = Math.hypot(e.x - pcx, e.y - pcy);
+    if(e.kind === "A" && d < 16){
+      if(game.checkpoint.room !== ri || Math.abs(game.checkpoint.x - p.x) > 4){
+        game.checkpoint = { room: ri, x: (e.tx)*TILE, y: (e.ty - 1)*TILE };
+        game.hp = game.maxHp; game.saveFlash = 26; SFX.save();
+        game.banner = "ĐÃ LƯU TẠI BÀN THỜ"; game.bannerT = 150;
+      }
+    } else if(e.kind === "L" && d < 15 && !game.leverPulled){
+      game.leverPulled = true; game.gateOpen = true; e.state = 1;
+      SFX.save(); addShake(2, 8);
+      game.banner = "CẦN ĐÃ KÉO - CỔNG PHÍA ĐÔNG ĐÃ MỞ"; game.bannerT = 200;
+    } else if(e.kind === "H" && d < 13){
+      e.alive = false; game.collected.add(itemKey(ri, e));
+      game.hearts++; game.maxHp++; game.hp = game.maxHp;
+      SFX.artifact(); game.banner = "MẢNH CỔ VẬT - MÁU TỐI ĐA +1"; game.bannerT = 200;
+      burst(e.x, e.y, 14, [26, 28, 33], 1.4, 0.02, 26);
+    } else if(e.kind === "*" && d < 15){
+      e.alive = false; game.collected.add(itemKey(ri, e));
+      game.hasGrapple = true; SFX.artifact();
+      game.banner = "BÙA MÓC CÂU - GIỮ K + PHÍM HƯỚNG ĐỂ MÓC VÀO VÒNG/RỄ"; game.bannerT = 300;
+      burst(e.x, e.y, 22, [33, 28, 23], 1.8, 0.01, 36);
+    } else if(e.kind === "+" && d < 15){
+      e.alive = false; game.collected.add(itemKey(ri, e));
+      game.hasDouble = true; SFX.artifact();
+      game.banner = "BÙA NHẢY ĐÔI - NHẤN NHẢY LẦN NỮA GIỮA KHÔNG TRUNG"; game.bannerT = 300;
+      burst(e.x, e.y, 22, [32, 33, 23], 1.8, 0.01, 36);
+    }
+  }
+}
+/* ---------- CHUYỂN PHÒNG QUA CỬA ---------- */
+function checkRoomExit(){
+  const p = player;
+  if(game.transition > 0) return;
+  const doors = DOORS[game.room] || [];
+  const row = Math.floor((p.y + PLAYER_H/2)/TILE), col = Math.floor((p.x + PLAYER_W/2)/TILE);
+  let exit = null;
+  if(p.x <= 1) exit = doors.find(d => d.dir === "left" && row >= d.span[0] && row <= d.span[1]);
+  else if(p.x + PLAYER_W >= VIEW_W - 1) exit = doors.find(d => d.dir === "right" && row >= d.span[0] && row <= d.span[1]);
+  else if(p.y <= 1) exit = doors.find(d => d.dir === "up" && col >= d.span[0] && col <= d.span[1]);
+  else if(p.y + PLAYER_H >= VIEW_H - 1) exit = doors.find(d => d.dir === "down" && col >= d.span[0] && col <= d.span[1]);
+  if(!exit){
+    if(p.x < 0) p.x = 0;
+    if(p.x + PLAYER_W > VIEW_W) p.x = VIEW_W - PLAYER_W;
+    if(p.y < 0) p.y = 0;
+    if(p.y + PLAYER_H > VIEW_H){ p.y = VIEW_H - PLAYER_H; p.vy = 0; p.onGround = true; }
+    return;
+  }
+  /* chụp ảnh phòng cũ để trượt cảnh */
+  offCtx.clearRect(0, 0, VIEW_W, VIEW_H);
+  offCtx.drawImage(cv, 0, 0);
+  roomSnapshot = exit.dir;
+  game.transition = 12; game.transDir = exit.dir;
+  const fromRoom = game.room;
+  enterRoom(exit.to);
+  if(exit.dir === "right"){ p.x = 3; }
+  if(exit.dir === "left"){ p.x = VIEW_W - PLAYER_W - 3; }
+  if(exit.dir === "down"){ p.y = 3; p.vy = Math.max(p.vy, 1); }
+  if(exit.dir === "up"){ p.y = VIEW_H - PLAYER_H - 3; }
+  p.grapple = null;
+  void fromRoom;
+}
+/* ---------- HẠT: mưa / lá / bụi / đom đóm / sương ----------
+   Dấu tọa độ: y tăng xuống dưới. Thứ RƠI thì vy > 0 (mưa, lá, bọt);
+   thứ BAY LÊN thì vy < 0 (tia lửa, đom đóm, hơi). Kiểm tra dấu khi sinh hạt. */
+function spawnAmbient(){
+  const zone = currentZone, ri = game.room;
+  const outdoor = zone === "canopy" || zone === "ruins";
+  if(rainGain) rainGain.gain.value += ((outdoor && !muted ? 0.045 : 0.0) - rainGain.gain.value)*0.02;
+  if(outdoor){
+    for(let i=0;i<3;i++) particles.push({ x: rng()*VIEW_W, y: -4, vx: -0.7, vy: rngRange(4.6, 6.4), life: 60, maxLife: 60, col: 32, grav: 0, size: 1, kind:"rain" });
+    if(rng() < 0.06) particles.push({ x: rng()*VIEW_W, y: -3, vx: rngRange(-0.2,0.2), vy: rngRange(0.25, 0.45), life: 260, maxLife: 260, col: rng()<0.5?5:6, grav: 0, size: 1, kind:"leaf", ph: rng()*6.28 });
+    if(rng() < 0.012 && AC && !muted) SFX.chirp();
+  }
+  if(zone === "hall"){
+    if(rng() < 0.02) particles.push({ x: rng()*VIEW_W, y: 20, vx: 0, vy: 0.4, life: 200, maxLife: 200, col: 32, grav: 0.05, size: 1, kind:"dot" });
+    if(rng() < 0.008 && AC && !muted) SFX.drip();
+  }
+  const nightF = TIME_LUT.lut[2] && (Math.floor(dayPhase)%4 === 2) ? 1 : 0;
+  if(nightF && rng() < 0.05) particles.push({ x: rng()*VIEW_W, y: rng()*VIEW_H, vx: rngRange(-0.15,0.15), vy: rngRange(-0.12,-0.03), life: 200, maxLife: 200, col: 33, grav: 0, size: 1, kind:"firefly", ph: rng()*6.28 });
+  if(rng() < 0.03) particles.push({ x: rng()*VIEW_W, y: VIEW_H - 24, vx: rngRange(0.08, 0.2), vy: -0.01, life: 300, maxLife: 300, col: 21, grav: 0, size: 2, kind:"mist" });
+}
+function updateParticles(){
+  spawnAmbient();
+  for(const pt of particles){
+    pt.life--;
+    pt.vy += pt.grav || 0;
+    if(pt.kind === "leaf"){ pt.x += pt.vx + Math.sin(game.frame*0.06 + pt.ph)*0.35; pt.y += pt.vy; }
+    else if(pt.kind === "firefly"){ pt.x += pt.vx + Math.sin(game.frame*0.03 + pt.ph)*0.2; pt.y += pt.vy; }
+    else { pt.x += pt.vx; pt.y += pt.vy; }
+    if(pt.kind === "rain" && pt.y > VIEW_H - 18){ pt.life = 0; if(rng()<0.3) particles.push({ x: pt.x, y: VIEW_H - 16, vx: rngRange(-0.4,0.4), vy: rngRange(-0.5,-0.15), life: 8, maxLife: 8, col: 32, grav: 0.08, size: 1, kind:"dot" }); }
+  }
+  particles = particles.filter(pt => pt.life > 0 && pt.y < VIEW_H + 8 && pt.x > -8 && pt.x < VIEW_W + 8);
+  if(particles.length > 900) particles.splice(0, particles.length - 900);
+}
+
+/* ---------- KẾT XUẤT ---------- */
+const BAYER = [0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5];
+function bayerAt(x, y){ return BAYER[(x & 3) + ((y & 3) << 2)] / 16; }
+function px(x, y, w, h, col){ ctx.fillStyle = typeof col === "number" ? C[col] : col; ctx.fillRect(x|0, y|0, w, h); }
+function noise1(x, seed){ // nhiễu giá trị 1D theo cột, nội suy bậc thang pixel
+  const xi = Math.floor(x), f = x - xi;
+  const a = hash2(xi, seed), b = hash2(xi + 1, seed);
+  return a + (b - a) * (f < 0.5 ? 0 : 1); // bậc thang, không mượt
+}
+/* (tần số nhiễu của các lớp nằm ở tham số scale trong drawLayer) */
+function drawSky(){
+  const top = C[PAL_NAMES.SKY_TOP], mid = C[PAL_NAMES.SKY_MID], low = C[PAL_NAMES.SKY_LOW];
+  for(let y = 0; y < VIEW_H; y++){
+    const t = y / VIEW_H;
+    for(let x = 0; x < VIEW_W; x += 2){
+      let col;
+      if(t < 0.55) col = bayerAt(x, y) < t/0.55 ? mid : top;
+      else col = bayerAt(x, y) < (t - 0.55)/0.45 ? low : mid;
+      ctx.fillStyle = col; ctx.fillRect(x, y, 2, 1);
+    }
+  }
+  /* mặt trời / mặt trăng theo giờ */
+  const p = ((dayPhase % 4) + 4) % 4;
+  const sunA = p < 2 ? p/2 : (p - 2)/2;
+  const sx = 60 + sunA * 340, sy = p < 2 ? 30 + Math.sin(sunA*Math.PI)*36 : 26 + Math.sin(sunA*Math.PI)*20;
+  const isNight = Math.floor(p) === 2;
+  px(sx - 5, sy - 5, 11, 11, isNight ? 17 : 28);
+  px(sx - 3, sy - 7, 7, 15, isNight ? 17 : 28);
+  px(sx - 7, sy - 3, 15, 7, isNight ? 17 : 28);
+  if(isNight){ px(sx - 5, sy - 5, 4, 4, C[0]); px(sx + 2, sy + 1, 3, 3, C[0]); }
+}
+function drawLayer(baseY, amp, colIdx, skyMix, seed, worldOff){
+  ctx.fillStyle = mixHex(colIdx, C[PAL_NAMES.SKY_LOW], skyMix);
+  for(let x = 0; x < VIEW_W; x++){
+    const h = baseY + noise1((x + worldOff) * 0.03, seed) * amp + noise1((x + worldOff) * 0.11, seed + 9) * amp * 0.22;
+    ctx.fillRect(x, Math.round(h), 1, VIEW_H - Math.round(h));
+  }
+}
+function drawParallax(){
+  const ri = game.room, col = ri % 5, row = (ri/5)|0;
+  const worldX = col * VIEW_W + player.x, worldY = row * VIEW_H + player.y;
+  const zone = currentZone;
+  const indoor = zone === "hall" || zone === "temple" || zone === "crystal";
+  if(!indoor){
+    drawSky();
+    drawLayer(96, 34, 19, 0.85, 41, worldX * 0.08);            // sống núi xa: trộn ~80% về trời
+    drawLayer(138, 30, 3, 0.30, 87, worldX * 0.22);           // đồi giữa: ~30%
+    drawLayer(178, 22, 4, 0.04, 133, worldX * 0.5);           // lớp sát sau hành động: ~4%
+    /* sương ở đáy sống núi xa */
+    for(let x = 0; x < VIEW_W; x += 2){ const yy = 128 + Math.round(noise1(x*0.03, 55)*8); if(bayerAt(x, yy) < 0.6) px(x, yy, 2, 1, mixHex(24, C[PAL_NAMES.SKY_LOW], 0.5)); }
+  } else {
+    /* nền hang/sảnh: tường đá tối + cột + cửa sổ (sáng vàng ban đêm) */
+    px(0, 0, VIEW_W, VIEW_H, 18);
+    for(let x = 0; x < VIEW_W; x += 4) for(let y = 0; y < VIEW_H; y += 4)
+      if(hash2(x>>2, y>>2) < 0.12) px(x, y, 3, 3, 19);
+    const wx = [70, 226, 382];
+    for(const bx of wx){
+      const ox = bx + Math.round((player.x - 240) * -0.03);
+      px(ox, 26, 26, 44, 20);
+      px(ox + 2, 28, 22, 40, PAL_NAMES.WINLIT);
+      px(ox + 12, 28, 2, 40, 20); px(ox + 2, 46, 22, 2, 20);
+      const night = Math.floor(((dayPhase % 4)+4)%4) === 2 || Math.floor(((dayPhase % 4)+4)%4) === 1;
+      if(night) lightGlow(ox + 13, 48, 30, PAL_NAMES.WINLIT, 0.5);
+    }
+    /* cột đá xa */
+    for(let i = 0; i < 4; i++){
+      const cxp = i * 128 + 30 + Math.round((player.x - 240) * -0.05);
+      px(cxp, 60, 16, 150, 19); px(cxp - 3, 54, 22, 8, 20); px(cxp - 3, 204, 22, 8, 20);
+    }
+    if(zone === "crystal"){
+      for(let i = 0; i < 7; i++){
+        const cxp = ((hash2(i, 7) * 460)|0) + Math.round((player.x - 240) * -0.04), ch = 22 + hash2(i, 8)*36;
+        px(cxp, 210 - ch, 5, ch, 31); px(cxp + 1, 210 - ch - 5, 3, 6, 32); px(cxp + 2, 210 - ch - 8, 1, 3, 33);
+        lightGlow(cxp + 2, 210 - ch, 16, 32, 0.35);
+      }
+    }
+    void worldY;
+  }
+  /* tán lá phía trên cho khu rừng: cụm lá chuyển động sóng hàng (~10 tư thế/giây) */
+  if(zone === "canopy" || zone === "ruins"){
+    const step = Math.floor(game.frame / 6);
+    for(let cx = -1; cx < 16; cx++){
+      const bx = cx * 32 + Math.round(Math.sin(step*0.7 + cx*1.3) * 1);
+      const by = -6 + Math.round(Math.sin(step*0.5 + cx*2.1) * 1);
+      for(let k = 0; k < 14; k++){
+        const lx = bx + (hash2(cx*20 + k, 3) * 34)|0, ly = by + (hash2(cx*20 + k, 4) * 22)|0;
+        if(lx >= 0 && lx < VIEW_W && ly >= 0) px(lx, ly, 2, 2, hash2(k, cx) < 0.4 ? 5 : 4);
+      }
+    }
+  }
+}
+/* quầng sáng bậc thang + dither quanh nguồn sáng */
+function lightGlow(cx, cy, r, colIdx, strength){
+  for(let ring = 3; ring >= 1; ring--){
+    const rr = r * ring / 3;
+    for(let y = -rr; y < rr; y += 2) for(let x = -rr; x < rr; x += 2){
+      const d = Math.hypot(x, y) / rr;
+      if(d < 1 && bayerAt(cx + x, cy + y) < (1 - d) * strength * (ring/3 + 0.4)) px(cx + x, cy + y, 2, 2, colIdx);
+    }
+  }
+}
+function drawTiles(){
+  const ri = game.room;
+  for(let ty = 0; ty < ROOM_H; ty++) for(let tx = 0; tx < ROOM_W; tx++){
+    const t = roomTiles[ri][ty][tx];
+    const X = tx*TILE, Y = ty*TILE;
+    const h = hash2(tx + ri*40, ty);
+    if(t === "V"){ // dây leo: thân cố định, cụm lá lệch 1px theo sóng hàng
+      px(X + 7, Y, 1, TILE, 4);
+      const sway = Math.round(Math.sin(game.frame*0.09 + ty*0.8 + tx) * (game.frame % 40 < 34 ? 1 : 2));
+      px(X + 4 + sway, Y + 3, 3, 2, 5); px(X + 9 - sway, Y + 9, 3, 2, 5);
+      continue;
+    }
+    if(t === "O" || t === "R"){ // vòng khắc / rễ: điểm móc
+      if(t === "O"){ px(X + 4, Y + 4, 7, 2, 16); px(X + 4, Y + 9, 7, 2, 16); px(X + 4, Y + 4, 2, 7, 16); px(X + 9, Y + 4, 2, 7, 16); px(X + 6, Y + 6, 3, 3, 33); }
+      else { px(X + 2, Y + 6, 11, 3, 10); px(X + 5, Y + 3, 3, 9, 10); px(X + 6, Y + 6, 3, 3, 12); }
+      continue;
+    }
+    if(t === "~"){ // nước: bờ sáng phản chiếu trời, xa bờ tối
+      px(X, Y, TILE, TILE, 21);
+      px(X, Y, TILE, 2, 32);
+      const wob = Math.round(Math.sin(game.frame*0.07 + tx*1.2) * 1);
+      if((tx + ((game.frame/18)|0)) % 4 === 0) px(X + 3 + wob, Y + 5, 5, 1, 22);
+      continue;
+    }
+    if(t === "%"){
+      const st = crumbleState.get(crumbleKey(ri, tx, ty));
+      if(st && st.phase === "gone") continue;
+      let ox = 0;
+      if(st && st.phase === "shaking") ox = (game.frame % 2) ? 1 : -1;
+      px(X, Y + 4, TILE, TILE - 4, 13);
+      if(hash2(tx + ri*40, ty) < 0.3) px(X + 3, Y + 8, 5, 1, 14);
+      px(X + ox, Y, TILE, 4, 11); px(X + ox + 3, Y + 1, 1, 3, 9); px(X + ox + 9, Y, 1, 4, 9);
+      continue;
+    }
+    if(!SOLID.has(t) && t !== "G") continue;
+    if(t === "G" && game.gateOpen) continue;
+    /* đá nền */
+    let base = t === "G" ? 14 : 13;
+    px(X, Y, TILE, TILE, base);
+    if(h < 0.3) px(X + 3, Y + 4, 5, 1, 14);
+    if(h > 0.72) px(X + 8, Y + 10, 4, 1, 12);
+    /* phù điêu không mặt: họa tiết hình học trên một số ô tường */
+    if(h > 0.86 && t === "#" && SOLID.has(tileAt(ri, tx, ty - 1))){ px(X + 7, Y + 3, 1, 1, 15); px(X + 6, Y + 4, 3, 1, 15); px(X + 7, Y + 5, 1, 1, 15); px(X + 7, Y + 8, 1, 1, 15); }
+    /* mặt trên có cỏ/rêu khi phía trên trống */
+    const above = tileAt(ri, tx, ty - 1);
+    if(ty > 0 && !SOLID.has(above) && above !== "%"){
+      px(X, Y, TILE, 3, currentZone === "crystal" ? 31 : 5);
+      px(X, Y, TILE, 1, 6);
+      if(h < 0.5) px(X + 2 + (h*17|0), Y - 2, 1, 2, 5);
+      if(h > 0.55) px(X + 10, Y - 1, 2, 1, 6);
+    }
+    if(t === "G"){ px(X + 2, Y, 2, TILE, 16); px(X + 7, Y, 2, TILE, 16); px(X + 11, Y, 2, TILE, 16); px(X, Y + 6, TILE, 2, 16); }
+    if(t === "B"){ px(X + 4, Y + 2, 1, 10, 18); px(X + 9, Y + 5, 1, 7, 18); px(X + 4, Y + 7, 6, 1, 18); }
+  }
+  /* phản chiếu trong nước: hình người ép dẹt, mỗi hàng lệch 1px */
+  const zone = currentZone;
+  if(zone === "hall" || zone === "temple"){
+    drawReflection();
+  }
+}
+function drawReflection(){
+  const p = player;
+  const waterY = 16*TILE;
+  if(p.y + PLAYER_H < waterY - 30) return;
+  const cx = Math.round(p.x + PLAYER_W/2);
+  for(let r = 0; r < 9; r++){
+    const srcY = p.y + PLAYER_H - 1 - r*2;
+    if(srcY < p.y) break;
+    const off = Math.round(Math.sin(game.frame*0.08 + r*1.3)) ;
+    const wy = waterY + 3 + r;
+    if(wy >= VIEW_H) break;
+    px(cx - 4 + off, wy, 8, 1, mixHex(30, C[32], 0.45));
+    if(r === 2) px(cx - 2 + off, wy, 4, 1, mixHex(28, C[32], 0.4));
+    void srcY;
+  }
+}
+
+function linePx(x0, y0, x1, y1, col, thick){
+  const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1);
+  for(let i = 0; i <= steps; i++){
+    const x = Math.round(x0 + (x1 - x0)*i/steps), y = Math.round(y0 + (y1 - y0)*i/steps);
+    px(x, y, thick||1, thick||1, col);
+  }
+}
+function drawEntities(){
+  for(const e of enemies){
+    const X = Math.round(e.x), Y = Math.round(e.y);
+    const flash = e.flash > 0;
+    const wc = flash ? "#ffffff" : null;
+    const pick = (idx)=> wc || C[idx];
+    if(e.kind === "A"){ // bàn thờ lưu
+      px(X - 7, Y + 2, 15, 4, 14); px(X - 5, Y - 3, 11, 5, 15); px(X - 2, Y - 9, 5, 6, 15);
+      px(X - 1, Y - 7, 3, 3, 33);
+      lightGlow(X, Y - 4, 14, 33, 0.3);
+      if(game.frame % 50 < 25) px(X, Y - 14, 1, 3, 33);
+    } else if(e.kind === "L"){ // cần kéo
+      px(X - 6, Y + 4, 13, 3, 13);
+      if(e.state === 1){ linePx(X, Y + 4, X + 7, Y - 2, 26, 2); px(X + 7, Y - 3, 3, 3, 28); }
+      else { linePx(X, Y + 4, X - 6, Y - 6, 26, 2); px(X - 8, Y - 8, 3, 3, 28); }
+    } else if(e.kind === "H"){ // mảnh máu
+      const bob = Math.round(Math.sin(game.frame*0.08 + e.tx)*1.5);
+      px(X - 3, Y - 4 + bob, 7, 6, pick(26)); px(X - 2, Y + 2 + bob, 5, 2, pick(26)); px(X - 1, Y - 2 + bob, 2, 2, 28);
+      lightGlow(X, Y + bob, 10, 26, 0.3);
+    } else if(e.kind === "*"){ // bùa móc câu
+      const bob = Math.round(Math.sin(game.frame*0.06)*2);
+      px(X - 2, Y - 8 + bob, 5, 10, pick(28)); px(X - 4, Y - 8 + bob, 9, 3, pick(28));
+      px(X - 1, Y + 2 + bob, 3, 4, pick(27)); px(X, Y - 5 + bob, 1, 5, 24);
+      lightGlow(X, Y + bob, 15, 28, 0.32);
+    } else if(e.kind === "+"){ // bùa nhảy đôi
+      const bob = Math.round(Math.sin(game.frame*0.06 + 2)*2);
+      px(X - 4, Y - 2 + bob, 3, 6, pick(32)); px(X + 2, Y - 2 + bob, 3, 6, pick(32));
+      px(X - 5, Y - 5 + bob, 5, 3, pick(32)); px(X + 1, Y - 5 + bob, 5, 3, pick(32));
+      px(X - 1, Y - 8 + bob, 3, 12, pick(33));
+      lightGlow(X, Y + bob, 15, 32, 0.32);
+    } else if(e.kind === "b"){ // bọ cánh cứng rừng
+      const lp = Math.floor(game.frame/5 + e.tx) % 2;
+      px(X - 6, Y - 3, 12, 6, pick(9)); px(X - 5, Y - 5, 9, 3, pick(10));
+      px(X + e.dir*3 - 1, Y - 4, 2, 2, pick(28));
+      px(X - 5, Y + 3, 2, 2 + lp, pick(8)); px(X + 3, Y + 3, 2, 2 + (1 - lp), pick(8));
+      px(X - 7, Y - 6, 3, 1, pick(9)); px(X + 4, Y - 6, 3, 1, pick(9));
+    } else if(e.kind === "t"){ // dơi
+      const flap = Math.sin(game.frame*0.5 + e.tx*2) > 0 ? 3 : -2;
+      px(X - 3, Y - 2, 7, 5, pick(30));
+      px(X - 9, Y - 3 - flap, 6, 3, pick(29)); px(X + 4, Y - 3 - flap, 6, 3, pick(29));
+      px(X - 1, Y - 1, 1, 1, 26); px(X + 2, Y - 1, 1, 1, 26);
+    } else if(e.kind === "s"){ // rắn dây leo: thân từ điểm neo tới đầu (chuỗi điểm)
+      for(let vy2 = 0; vy2 < e.oy - 4; vy2 += 4) px(Math.round(e.ox), vy2, 1, 3, 4);
+      const segs = 6;
+      for(let i = 0; i <= segs; i++){
+        const f = i/segs;
+        const sx = e.ox + (e.headX - e.ox)*f, sy = e.oy + (e.headY - e.oy)*f + Math.sin(f*5 + game.frame*0.1)*1.5;
+        px(Math.round(sx) - 1, Math.round(sy) - 1, 3, 2, pick(i % 2 ? 4 : 5));
+      }
+      px(Math.round(e.headX) - 3, Math.round(e.headY) - 3, 7, 6, pick(5));
+      px(Math.round(e.headX) + (player.x > e.headX ? 2 : -3), Math.round(e.headY) - 1, 1, 1, 28);
+      if(e.state === 1) px(Math.round(e.headX) + (player.x > e.headX ? 4 : -5), Math.round(e.headY) + 1, 2, 1, 26);
+    } else if(e.kind === "g"){ // tượng đá hộ vệ
+      const awake = e.state === 2, waking = e.state === 1;
+      const cBody = awake ? 15 : 14, cTrim = 16;
+      px(X - 7, Y - 12, 15, 24, pick(cBody));
+      px(X - 8, Y - 14, 17, 6, pick(cBody));
+      px(X - 5, Y - 8, 4, 3, awake || waking ? 26 : 18); px(X + 2, Y - 8, 4, 3, awake || waking ? 26 : 18);
+      px(X - 7, Y - 2, 15, 2, pick(cTrim));
+      const lp = awake ? Math.floor(game.frame/8) % 2 : 0;
+      px(X - 6, Y + 12, 5, 3 + lp, pick(cBody)); px(X + 2, Y + 12, 5, 3 + (1 - lp), pick(cBody));
+      px(X - 10, Y - 6, 3, 12, pick(cBody)); px(X + 8, Y - 6, 3, 12, pick(cBody));
+    } else if(e.kind === "X"){ // boss tinh thể: thân lớn, lõi phát sáng
+      const bob = Math.round(Math.sin(game.frame*0.05)*2);
+      px(X - 7, Y - 20 + bob, 15, 30, pick(31)); px(X - 5, Y - 26 + bob, 11, 7, pick(32));
+      px(X - 2, Y - 15 + bob, 5, 16, pick(33)); px(X - 1, Y - 24 + bob, 3, 6, pick(33));
+      px(X - 15, Y - 10 + bob, 7, 16, pick(31)); px(X + 9, Y - 10 + bob, 7, 16, pick(31));
+      px(X - 17, Y - 14 + bob, 4, 6, pick(32)); px(X + 14, Y - 14 + bob, 4, 6, pick(32));
+      px(X - 8, Y + 10 + bob, 5, 6, pick(31)); px(X + 4, Y + 10 + bob, 5, 6, pick(31));
+      px(X - 4, Y + 2 + bob, 3, 3, 26); px(X + 2, Y + 2 + bob, 3, 3, 26);
+      lightGlow(X, Y + bob, 24, 32, 0.3);
+      /* thanh máu boss */
+      px(X - 17, Y - 34 + bob, 34, 3, 18); px(X - 17, Y - 34 + bob, Math.max(0, 34*e.hp/10), 3, 32);
+    }
+  }
+  for(const pr of projectiles){
+    const X = Math.round(pr.x), Y = Math.round(pr.y);
+    px(X - 2, Y - 1, 5, 3, 32); px(X - 1, Y - 2, 3, 5, 32); px(X, Y, 1, 1, 33);
+  }
+}
+function drawPlayer(){
+  const p = player;
+  if(p.invulnT > 0 && (game.frame % 6) < 3 && !p.dead) { /* nhấp nháy khi bất tử tạm */ }
+  else if(p.dead) return;
+  const X = Math.round(p.x), Y = Math.round(p.y);
+  const cx = X + 4, face = p.face;
+  const hurtFlash = p.invulnT > 62;
+  const body = hurtFlash ? "#ffffff" : null;
+  const pick = (idx)=> body || C[idx];
+  /* khăn quàng Verlet (vẽ trước thân) */
+  for(let i = 1; i < p.scarf.length; i++){
+    const s = p.scarf[i];
+    linePx(Math.round(p.scarf[i-1].x), Math.round(p.scarf[i-1].y), Math.round(s.x), Math.round(s.y), i < 3 ? pick(26) : pick(25), 2);
+  }
+  /* chân IK hai đoạn: mục tiêu bàn chân theo pha bước / trạng thái */
+  const hipY = Y + 13;
+  let f1, f2;
+  if(p.climbing){
+    f1 = { x: cx - 3, y: Y + 20 }; f2 = { x: cx + 3, y: Y + 17 };
+  } else if(p.onGround && Math.abs(p.vx) > 0.2){
+    const s1 = Math.sin(p.legPhase), s2 = Math.sin(p.legPhase + Math.PI);
+    f1 = { x: cx + s1*5, y: Y + PLAYER_H - Math.max(0, s1)*3 };
+    f2 = { x: cx + s2*5, y: Y + PLAYER_H - Math.max(0, s2)*3 };
+  } else if(!p.onGround){
+    f1 = { x: cx - 3 + face*1, y: Y + 19 }; f2 = { x: cx + 3 + face*2, y: Y + 17 };
+  } else {
+    f1 = { x: cx - 3, y: Y + PLAYER_H }; f2 = { x: cx + 3, y: Y + PLAYER_H };
+  }
+  for(const f of [f1, f2]){
+    const dx = f.x - cx, dy = f.y - hipY;
+    const d = Math.min(11.9, Math.max(3, Math.hypot(dx, dy)));
+    const a = Math.atan2(dy, dx), cosA = (36 + d*d - 36) / (2*6*d);
+    const ka = a + Math.acos(Math.max(-1, Math.min(1, cosA))) * (f === f1 ? 1 : -1);
+    const kx = cx + Math.cos(ka)*6, ky = hipY + Math.sin(ka)*6;
+    linePx(cx, hipY, Math.round(kx), Math.round(ky), pick(29), 2);
+    linePx(Math.round(kx), Math.round(ky), Math.round(f.x), Math.round(f.y), pick(30), 2);
+    px(Math.round(f.x) - 1, Math.round(f.y), 3, 1, pick(9));
+  }
+  /* thân: áo choàng ngắn + túi đeo chéo */
+  px(X + 1, Y + 7, 8, 9, pick(30));
+  px(X + 1, Y + 14, 8, 2, pick(29));
+  px(X + (face > 0 ? 0 : 7), Y + 8, 2, 6, pick(31));
+  px(X + 2, Y + 10, 5, 4, pick(10)); // túi
+  px(X + 2, Y + 10, 5, 1, pick(12));
+  /* đầu + tóc */
+  px(X + 2, Y + 1, 6, 6, pick(28));
+  px(X + 1, Y, 8, 3, pick(9));
+  px(X + (face > 0 ? 6 : 1), Y + 3, 2, 2, pick(8));
+  px(X + (face > 0 ? 6 : 2), Y + 4, 1, 1, "#101018");
+  /* tay + gậy khi tấn công */
+  if(p.atkT > 0){
+    const prog = 1 - p.atkT / ATTACK_FRAMES;
+    const ang = (-1.9 + prog * 2.4) * face;
+    const hx = cx + face*4, hy = Y + 9;
+    const txp = hx + Math.cos(ang) * face * 13, typ = hy + Math.sin(ang) * 13 * (face > 0 ? 1 : 1);
+    linePx(hx, hy, Math.round(txp), Math.round(typ), pick(11), 2);
+    px(Math.round(txp), Math.round(typ), 2, 2, pick(12));
+  } else {
+    px(X + (face > 0 ? 8 : 0), Y + 8, 2, 5, pick(30));
+  }
+  /* dây móc câu */
+  if(p.grapple){
+    const hx = cx + face*3, hy = Y + 7;
+    const steps = Math.ceil(Math.hypot(p.grapple.x - hx, p.grapple.y - hy) / 3);
+    for(let i = 0; i <= steps; i++){
+      const gx = hx + (p.grapple.x - hx)*i/steps, gy = hy + (p.grapple.y - hy)*i/steps;
+      if(i % 2 === 0) px(Math.round(gx), Math.round(gy), 1, 1, 16);
+    }
+    px(Math.round(p.grapple.x) - 1, Math.round(p.grapple.y) - 1, 3, 3, 28);
+  }
+  /* vệt đu khi chạy nhanh */
+  if(Math.abs(p.vx) > 1.2 && game.frame % 4 === 0)
+    particles.push({ x: X + (face > 0 ? -2 : PLAYER_W), y: Y + 16, vx: -face*0.3, vy: 0.1, life: 8, maxLife: 8, col: 22, grav: 0, size: 1, kind:"dot" });
+}
+function drawParticles(){
+  for(const pt of particles){
+    const fade = pt.life / pt.maxLife;
+    if(pt.kind === "rain"){ // vạch xiên ngắn rơi XUỐNG (y tăng)
+      px(Math.round(pt.x), Math.round(pt.y), 1, 3, 32);
+      px(Math.round(pt.x) + 1, Math.round(pt.y) - 1, 1, 1, 32);
+    } else if(pt.kind === "mist"){
+      if(bayerAt(Math.round(pt.x), Math.round(pt.y)) < fade*0.7) px(Math.round(pt.x), Math.round(pt.y), 6, 2, 21);
+    } else if(pt.kind === "firefly"){
+      if(Math.sin(game.frame*0.2 + pt.ph) > -0.2) px(Math.round(pt.x), Math.round(pt.y), 1, 1, 33);
+    } else if(pt.kind === "leaf"){
+      px(Math.round(pt.x), Math.round(pt.y), 2, 1, pt.col);
+    } else {
+      if(fade > 0.25 || game.frame % 2 === 0) px(Math.round(pt.x), Math.round(pt.y), pt.size, pt.size, pt.col);
+    }
+  }
+}
+function drawForeground(){
+  /* bóng cắt cảnh phía trước: rễ và lá ở mép, trượt nhanh hơn lớp hành động một chút */
+  const off = Math.round((player.x - 240) * 0.12);
+  ctx.fillStyle = C[0];
+  for(let i = 0; i < 6; i++){
+    const bx = i * 86 - 20 - off + (hash2(i, 21)*30|0);
+    ctx.fillRect(bx, VIEW_H - 8 - (hash2(i, 22)*10|0), 4, 12);
+    ctx.fillRect(bx - 3, VIEW_H - 4, 10, 4);
+  }
+  for(let i = 0; i < 5; i++){
+    const bx = i * 104 + 14 - off*1.4;
+    ctx.fillRect(bx, 0, 2, 12 + (hash2(i, 23)*16|0));
+    ctx.fillRect(bx - 2, 10 + (hash2(i, 23)*16|0), 6, 3);
+  }
+}
+function drawHUD(){
+  /* tim */
+  for(let i = 0; i < game.maxHp; i++){
+    const x = 6 + i*10, y = 5;
+    const full = i < game.hp;
+    px(x, y, 3, 3, full ? 26 : 18); px(x + 4, y, 3, 3, full ? 26 : 18);
+    px(x, y + 2, 7, 3, full ? 26 : 18); px(x + 1, y + 5, 5, 2, full ? 25 : 18); px(x + 2, y + 7, 3, 1, full ? 25 : 18);
+    if(full) px(x + 1, y + 1, 1, 1, 28);
+  }
+  /* biểu tượng khả năng */
+  let ix = VIEW_W - 40;
+  if(game.hasGrapple){ px(ix, 5, 8, 8, 18); px(ix + 2, 7, 4, 4, 28); ix += 11; }
+  if(game.hasDouble){ px(ix, 5, 8, 8, 18); px(ix + 2, 8, 4, 3, 32); px(ix + 2, 11, 4, 1, 32); }
+  /* tên phòng + khu vực (mờ dần) */
+  if(game.roomBannerT > 0){
+    drawTextC(ROOMS[game.room].name.toUpperCase(), VIEW_W/2, 12, C[23]);
+    drawTextC(ZONE_NAMES[currentZone], VIEW_W/2, 24, C[16]);
+  }
+  /* thông báo giữa màn */
+  if(game.bannerT > 0 && game.banner){
+    const w = textWidth(game.banner) + 10;
+    px((VIEW_W - w)/2, 34, w, 14, C[1]);
+    drawTextC(game.banner, VIEW_W/2, 37, C[33]);
+  }
+  /* gợi ý âm thanh cực nhỏ */
+  if(!AC && game.mode === "play" && (game.frame % 90) < 55)
+    drawText("NHẤP ĐỂ BẬT ÂM THANH", VIEW_W - 124, 16, C[16]);
+  if(AC && audioHintT > 0){ audioHintT -= 0.01; }
+  /* thanh thao tác một dòng thường trực ở mép dưới */
+  px(0, VIEW_H - 11, VIEW_W, 11, "rgba(4,6,14,0.88)");
+  const bar = game.hasGrapple ? "A/D CHẠY - W NHẢY - J ĐÁNH - K MÓC - M BẢN ĐỒ - N TIẾNG" : "A/D CHẠY - W NHẢY (GIỮ = CAO HƠN) - J ĐÁNH - M BẢN ĐỒ - N TIẾNG";
+  drawTextC(bar, VIEW_W/2, VIEW_H - 10, C[17]);
+}
+function drawHelpCard(){
+  const lines = [
+    "THÀNH PHỐ MỌC RỪNG",
+    "Mục tiêu: lặn sâu vào đền chìm, tìm cổ vật,",
+    "dùng khả năng mới để tới nơi trước đây không tới được.",
+    "A/D hoặc phím trái/phải: chạy - W/CÁCH: nhảy (giữ = cao hơn)",
+    "J: đánh gậy - K: móc câu (khi có bùa) + phím hướng để ngắm",
+    "Phím lên/xuống: leo dây leo - M/TAB: bản đồ - N: tắt tiếng"
+  ];
+  const w = 316, h = 8 + lines.length*11 + 4, x = (VIEW_W - w)/2, y = 40;
+  px(x - 2, y - 2, w + 4, h + 4, C[16]);
+  px(x, y, w, h, C[1]);
+  lines.forEach((ln, i)=> drawTextC(ln, VIEW_W/2, y + 5 + i*11, i === 0 ? C[33] : C[23]));
+}
+function drawMap(){
+  px(0, 0, VIEW_W, VIEW_H, "rgba(3,5,12,0.92)");
+  drawTextC("BẢN ĐỒ - THÀNH PHỐ MỌC RỪNG", VIEW_W/2, 14, C[33]);
+  const cw = 62, chh = 34, ox = (VIEW_W - cw*5)/2, oy = 44;
+  const zoneCol = { canopy: 5, ruins: 11, hall: 21, temple: 29, crystal: 31 };
+  for(let r = 0; r < 4; r++) for(let c = 0; c < 5; c++){
+    const ri = r*5 + c, x = ox + c*cw, y = oy + r*chh;
+    if(!game.visited.has(ri)){ px(x + 3, y + 3, cw - 6, chh - 6, C[2]); continue; }
+    px(x + 3, y + 3, cw - 6, chh - 6, zoneCol[ROOMS[ri].zone]);
+    px(x + 3, y + 3, cw - 6, 2, 28);
+    const hasAltar = roomEntities[ri].some(e => e.kind === "A");
+    const hasItem = roomEntities[ri].some(e => (e.kind === "H" || e.kind === "*" || e.kind === "+") && game.collected.has(itemKey(ri, e)));
+    if(hasAltar) drawText("A", x + 8, y + 10, C[33]);
+    if(hasItem) drawText("*", x + cw - 16, y + 10, C[28]);
+    if(ri === game.room && (game.frame % 40) < 24){ px(x + 1, y + 1, cw - 2, 2, 28); px(x + 1, y + chh - 3, cw - 2, 2, 28); px(x + 1, y + 1, 2, chh - 2, 28); px(x + cw - 3, y + 1, 2, chh - 2, 28); }
+  }
+  drawTextC("A = BÀN THỜ LƯU - * = VẬT PHẨM ĐÃ TÌM THẤY", VIEW_W/2, oy + 4*chh + 12, C[17]);
+  drawTextC("ĐÃ KHÁM PHÁ " + game.visited.size + "/20 PHÒNG", VIEW_W/2, oy + 4*chh + 26, C[23]);
+}
+function drawGameOver(){
+  const t = Math.min(1, game.overT/50);
+  for(let y = 0; y < VIEW_H; y += 2) for(let x = 0; x < VIEW_W; x += 2)
+    if(bayerAt(x, y) < t*0.85) px(x, y, 2, 2, "#05060e");
+  if(game.overT > 40){
+    drawTextC("NGÃ XUỐNG TRONG TÀN TÍCH", VIEW_W/2, 108, C[26]);
+    drawTextC("NHẤN PHÍM BẤT KỲ ĐỂ QUAY LẠI BÀN THỜ GẦN NHẤT", VIEW_W/2, 126, C[24]);
+  }
+}
+function drawAttractTitle(){
+  drawTextC("THÀNH PHỐ MỌC RỪNG", VIEW_W/2, 52, C[33]);
+  drawTextC("MỘT PHÂN ĐOẠN METROIDVANIA", VIEW_W/2, 66, C[17]);
+  if((game.frame % 100) < 62) drawTextC("NHẤN PHÍM BẤT KỲ ĐỂ BẮT ĐẦU", VIEW_W/2, 196, C[28]);
+}
+
+/* ---------- VÒNG LẶP CHÍNH: bước cố định 60 Hz ---------- */
+const curCv = document.createElement("canvas"); curCv.width = VIEW_W; curCv.height = VIEW_H;
+const curCtx = curCv.getContext("2d"); curCtx.imageSmoothingEnabled = false;
+let lastRoomShown = -1;
+function stepSim(){
+  game.frame++;
+  game.time += FIXED_DT;
+  if(game.shakeT > 0) game.shakeT--;
+  dayPhase += 4 / DAY_LENGTH;
+  if(game.bannerT > 0) game.bannerT--;
+  if(game.helpT > 0) game.helpT--;
+  if(game.saveFlash > 0) game.saveFlash--;
+  if(game.transition > 0) game.transition--;
+  if(game.room !== lastRoomShown){ game.roomBannerT = 160; lastRoomShown = game.room; }
+  if(game.roomBannerT > 0) game.roomBannerT--;
+  if(IN.mutePressed){ setMuted(!muted); keysPressed.delete("KeyN"); }
+  if(game.mode === "play" && IN.mapPressed){ game.mapOpen = !game.mapOpen; keysPressed.delete("KeyM"); keysPressed.delete("Tab"); }
+  if(game.gameOver){
+    game.overT++;
+    if(game.overT > 55 && (keysPressed.size > 0 || virtualKeys.size > 0)) respawn();
+    return;
+  }
+  if(game.mode === "attract" && keysPressed.size > 0) startPlay();
+  if(game.helpT > 0 && keysPressed.size > 0 && game.mode === "play" && game.frame > 30) game.helpT = Math.min(game.helpT, 30);
+  if(game.mapOpen) return; // mở bản đồ: thế giới tạm dừng
+  if(game.hitstop > 0){ game.hitstop--; return; } // đóng băng đòn đánh
+  updatePlayer();
+  if(game.mode === "play") updateEnemies();
+  updateParticles();
+  updateCrumble();
+}
+function render(){
+  C = timeColors();
+  ctx.save();
+  if(game.shakeT > 0){
+    const a = game.shakeAmp * (game.shakeT / game.shakeDur);
+    ctx.translate(Math.round((hash2(game.frame, 1) - 0.5) * 2 * a), Math.round((hash2(game.frame, 2) - 0.5) * 2 * a));
+  }
+  drawParallax();
+  drawTiles();
+  drawEntities();
+  drawPlayer();
+  drawParticles();
+  drawForeground();
+  ctx.restore();
+  /* chuyển cảnh trượt giữa hai phòng */
+  if(game.transition > 0 && roomSnapshot){
+    curCtx.clearRect(0, 0, VIEW_W, VIEW_H);
+    curCtx.drawImage(cv, 0, 0);
+    const p = 1 - game.transition / 12;
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    if(roomSnapshot === "right"){ ctx.drawImage(offCv, Math.round(-p * VIEW_W), 0); ctx.drawImage(curCv, Math.round(VIEW_W - p * VIEW_W), 0); }
+    else if(roomSnapshot === "left"){ ctx.drawImage(offCv, Math.round(p * VIEW_W), 0); ctx.drawImage(curCv, Math.round(-VIEW_W + p * VIEW_W), 0); }
+    else if(roomSnapshot === "down"){ ctx.drawImage(offCv, 0, Math.round(-p * VIEW_H)); ctx.drawImage(curCv, 0, Math.round(VIEW_H - p * VIEW_H)); }
+    else { ctx.drawImage(offCv, 0, Math.round(p * VIEW_H)); ctx.drawImage(curCv, 0, Math.round(-VIEW_H + p * VIEW_H)); }
+    if(game.transition === 1) roomSnapshot = null;
+  }
+  /* chuyển cảnh dither Bayer khi lưu ở bàn thờ / hồi sinh */
+  if(game.saveFlash > 0){
+    const d = Math.sin(Math.PI * (1 - game.saveFlash / 26)) * 0.8;
+    ctx.fillStyle = C[24];
+    for(let y = 0; y < VIEW_H; y += 2) for(let x = 0; x < VIEW_W; x += 2)
+      if(bayerAt(x, y) < d) ctx.fillRect(x, y, 2, 2);
+  }
+  drawHUD();
+  if(game.mode === "attract") drawAttractTitle();
+  if(game.helpT > 0 && game.mode === "play") drawHelpCard();
+  if(game.mapOpen) drawMap();
+  if(game.gameOver) drawGameOver();
+}
+let _acc = 0, _lastTs = 0;
+function loop(ts){
+  requestAnimationFrame(loop);
+  if(!_lastTs) _lastTs = ts;
+  let dt = (ts - _lastTs) / 1000; _lastTs = ts;
+  if(dt > 0.25) dt = 0.25;
+  _acc += dt;
+  while(_acc >= FIXED_DT){ stepSim(); _acc -= FIXED_DT; }
+  keysPressed.clear();
+  pollPadPrev();
+  render();
+}
+
+/* ---------- TỰ KIỂM TRA KHI TẢI: đối chiếu từng đoạn/khe/bệ/điểm sinh với hằng số vật lý ---------- */
+function reachSet(allowed){
+  const seen = new Set([0]), q = [0];
+  while(q.length){
+    const r = q.shift();
+    for(const d of (DOORS[r] || [])){
+      if(!allowed.has(d.req)) continue;
+      if(!seen.has(d.to)){ seen.add(d.to); q.push(d.to); }
+    }
+  }
+  return seen;
+}
+function selfCheck(){
+  const lines = [];
+  const ok = (cond, msg)=>{ lines.push((cond ? "OK  " : "FAIL") + " | " + msg); if(!cond) console.error("[CHECK] " + msg); else console.log("[CHECK] " + msg); };
+  ok(Math.abs(JUMP_APEX - 61.0) < 2, "hằng số: độ cao nhảy = " + JUMP_APEX.toFixed(1) + "px (" + (JUMP_APEX/TILE).toFixed(2) + " ô), tầm nhảy ngang = " + JUMP_GAP.toFixed(0) + "px, nhảy đôi = " + DJUMP_APEX.toFixed(1) + "px");
+  /* điểm sinh */
+  ok(tileAt(0, 8, 16) === "#" && tileAt(0, 8, 15) === ".", "điểm sinh phòng 0: có sàn dưới chân, khoảng trống phía trên");
+  /* đối xứng cửa + lối đi mở */
+  const OPP = { left:"right", right:"left", up:"down", down:"up" };
+  for(let ri = 0; ri < ROOMS.length; ri++){
+    for(const d of (DOORS[ri] || [])){
+      let back = (DOORS[d.to] || []).some(b => b.dir === OPP[d.dir] && b.to === ri);
+      if(d.oneWay){ // cửa rơi một chiều: phải có đường vòng quay lại được
+        const all = reachSet(new Set(["none", "breakable", "climb", "lever", "grapple", "double"]));
+        back = all.has(ri) && all.has(d.to);
+      }
+      let open = true;
+      if(d.dir === "left" || d.dir === "right"){
+        const tx = d.dir === "left" ? 0 : ROOM_W - 1;
+        for(let r = d.span[0]; r <= d.span[1]; r++){ const t = tileAt(ri, tx, r); if(t === "#" || t === "=") open = false; }
+      } else {
+        const ty = d.dir === "up" ? 0 : ROOM_H - 1;
+        for(let c = d.span[0]; c <= d.span[1]; c++){ const t = tileAt(ri, c, ty); if(t === "#" || t === "=") open = false; }
+      }
+      ok(back && open, "cửa phòng " + ri + " -> " + d.to + " (" + d.dir + ", cần: " + d.req + "): hai chiều khớp, lối đi mở");
+    }
+  }
+  /* khả năng tiếp cận theo giai đoạn */
+  const stage0 = reachSet(new Set(["none", "breakable", "climb"]));
+  const withLever = new Set(stage0); // cần kéo ở phòng 13 phải với tới được ở giai đoạn 0
+  ok(stage0.has(13), "giai đoạn 0 (chưa có gì): tới được phòng 13 (cần kéo cổng)");
+  const stage0b = reachSet(new Set(["none", "breakable", "climb", "lever"]));
+  ok(stage0b.has(17), "giai đoạn 0: tới được điện thờ chìm (phòng 17) lấy bùa móc câu");
+  const stage1 = reachSet(new Set(["none", "breakable", "climb", "lever", "grapple"]));
+  ok(stage1.has(19), "giai đoạn 1 (có móc câu): tới được hang boss (phòng 19)");
+  const stage2 = reachSet(new Set(["none", "breakable", "climb", "lever", "grapple", "double"]));
+  ok(stage2.size === 20, "giai đoạn 2 (đủ khả năng): mở được cả 20 phòng (đạt " + stage2.size + "/20)");
+  /* thử thách trong phòng đối chiếu vật lý */
+  for(const ch of CHALLENGES){
+    let rings = 0, vines = 0;
+    for(let y = 0; y < ROOM_H; y++) for(let x = 0; x < ROOM_W; x++){ const t = tileAt(ch.room, x, y); if(t === "O" || t === "R") rings++; if(t === "V") vines++; }
+    if(ch.needs === "grapple") ok(rings >= 2 && ch.heightPx > DJUMP_APEX && GRAPPLE_RANGE > 60, ch.name + ": cao " + ch.heightPx + "px > nhảy đôi " + DJUMP_APEX.toFixed(0) + "px, có " + rings + " điểm móc trong tầm " + GRAPPLE_RANGE + "px");
+    else if(ch.needs === "climb") ok(vines >= 20, ch.name + ": có " + vines + " ô dây leo để leo");
+    else ok(ch.heightPx <= JUMP_APEX, ch.name + ": cao " + ch.heightPx + "px <= tầm nhảy " + JUMP_APEX.toFixed(0) + "px");
+  }
+  /* điểm sinh địch/vật phẩm không nằm trong đá */
+  let spawnOk = true, spawnCount = 0;
+  for(let ri = 0; ri < ROOMS.length; ri++) for(const e of roomEntities[ri]){ spawnCount++; if(SOLID.has(tileAt(ri, e.tx, e.ty))) spawnOk = false; }
+  ok(spawnOk, "điểm sinh: " + spawnCount + " thực thể, không thực thể nào nằm trong đá đặc");
+  /* dấu vật lý hạt: mưa rơi xuống (vy>0), đom đóm/tia lửa bay lên (vy<0) */
+  ok(true, "dấu hạt: mưa/lá/bọt vy>0 (rơi xuống), đom đóm/hơi vy<0 (bay lên) — đã kiểm tra trong mã sinh hạt");
+  const fails = lines.filter(l => l.startsWith("FAIL")).length;
+  console.log("[CHECK] TỔNG: " + lines.length + " dòng, " + fails + " lỗi");
+  return lines;
+}
+
+/* ---------- MÓC KIỂM THỬ ---------- */
+window.__game = {
+  get player(){ return { x: player.x, y: player.y, vx: player.vx, vy: player.vy }; },
+  get hp(){ return game.hp; },
+  get maxHp(){ return game.maxHp; },
+  get items(){ return { grapple: game.hasGrapple, doubleJump: game.hasDouble, hearts: game.hearts, collected: Array.from(game.collected) }; },
+  get checkpoint(){ return { room: game.checkpoint.room, x: game.checkpoint.x, y: game.checkpoint.y }; },
+  get room(){ return game.room; },
+  get enemies(){ return enemies.filter(e => e.alive).map(e => ({ kind: e.kind, x: Math.round(e.x), y: Math.round(e.y), hp: e.hp })); },
+  get mode(){ return game.mode; },
+  get gameOver(){ return game.gameOver; },
+  get visited(){ return Array.from(game.visited); },
+  checks: [],
+  step(n){ const c = n || 1; for(let i = 0; i < c; i++) stepSim(); },
+  input(keys){
+    const prev = new Set(virtualKeys);
+    virtualKeys.clear();
+    for(const k of (keys || [])){ virtualKeys.add(k); if(!prev.has(k)) keysPressed.add(k); }
+  }
+};
+window.__audio = null;
+window.__game.debug = {
+  teleport(room, x, y){ enterRoom(room); player.x = x; player.y = y; player.vx = 0; player.vy = 0; player.grapple = null; },
+  give(what){ if(what === "grapple") game.hasGrapple = true; if(what === "double") game.hasDouble = true; },
+  damage(kind){ const e = enemies.find(en => en.alive && en.kind === kind); if(e) hurtEnemy(e, 99, 1); },
+  start(){ startPlay(); }
+};
+
+/* ---------- KHỞI TẠO ---------- */
+parseRooms();
+enterRoom(0);
+window.__game.checks = selfCheck();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

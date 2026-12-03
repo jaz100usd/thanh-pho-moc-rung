@@ -7,11 +7,28 @@
 <style>
   html, body { margin:0; padding:0; background:#000; height:100%; overflow:hidden; }
   body { display:flex; align-items:center; justify-content:center; }
-  canvas { image-rendering: pixelated; image-rendering: crisp-edges; background:#000; }
+  canvas { image-rendering: pixelated; image-rendering: crisp-edges; background:#000; touch-action: none; }
+  #touch { position: fixed; inset: 0; pointer-events: none; display: none; z-index: 5; }
+  body.touch #touch { display: block; }
+  .tbtn { position: absolute; pointer-events: auto; width: 54px; height: 54px; border: 2px solid rgba(232,255,242,.4);
+    background: rgba(8,12,26,.38); color: #e8fff2; font: bold 19px monospace; border-radius: 12px;
+    display: flex; align-items: center; justify-content: center; user-select: none; -webkit-user-select: none; touch-action: none; }
+  .tbtn:active { background: rgba(88,160,90,.5); }
+  .tbtn.small { width: 42px; height: 42px; font-size: 11px; }
 </style>
 </head>
 <body>
 <canvas id="game" width="480" height="270"></canvas>
+<div id="touch">
+  <div class="tbtn" id="btnL" style="left:12px; bottom:24px;">&#9664;</div>
+  <div class="tbtn" id="btnR" style="left:78px; bottom:24px;">&#9654;</div>
+  <div class="tbtn" id="btnD" style="left:45px; bottom:90px;">&#9660;</div>
+  <div class="tbtn" id="btnJump" style="right:12px; bottom:24px; width:62px; height:62px;">&#11014;</div>
+  <div class="tbtn" id="btnAtk" style="right:86px; bottom:24px;">J</div>
+  <div class="tbtn" id="btnGrap" style="right:86px; bottom:90px;">K</div>
+  <div class="tbtn" id="btnU" style="right:20px; bottom:100px;">&#9650;</div>
+  <div class="tbtn small" id="btnMap" style="right:12px; top:40px;">B.&#272;&#7890;</div>
+</div>
 <script>
 "use strict";
 /* ================================================================
@@ -70,7 +87,8 @@ const cv = document.getElementById("game");
 const ctx = cv.getContext("2d");
 ctx.imageSmoothingEnabled = false;
 function fitCanvas(){
-  const s = Math.max(1, Math.floor(Math.min(innerWidth/VIEW_W, innerHeight/VIEW_H)));
+  const rs = Math.min(innerWidth/VIEW_W, innerHeight/VIEW_H);
+  const s = rs >= 1 ? Math.floor(rs) : rs;
   cv.style.width = (VIEW_W*s)+"px"; cv.style.height = (VIEW_H*s)+"px";
 }
 addEventListener("resize", fitCanvas); fitCanvas();
@@ -238,7 +256,7 @@ addEventListener("keydown", e=>{
   firstGesture();
 });
 addEventListener("keyup", e=>{ keysDown.delete(e.code); });
-addEventListener("pointerdown", ()=> firstGesture());
+addEventListener("pointerdown", ()=>{ firstGesture(); if(game.mode === "attract") startPlay(); });
 addEventListener("blur", ()=> keysDown.clear());
 function held(code){ return keysDown.has(code) || virtualKeys.has(code); }
 function pressed(code){ return keysPressed.has(code); }
@@ -255,6 +273,28 @@ const IN = {
   get mapPressed(){ return pressed("KeyM")||pressed("Tab")||padPressed(9); },
   get mutePressed(){ return pressed("KeyN")||padPressed(3); }
 };
+/* ---------- ĐIỀU KHIỂN CẢM ỨNG (điện thoại): nút phủ, nối vào virtualKeys ---------- */
+function bindTouchBtn(id, code, edgeOnly){
+  const el = document.getElementById(id);
+  if(!el) return;
+  el.addEventListener("pointerdown", e=>{
+    e.preventDefault(); firstGesture();
+    if(game.mode === "attract") startPlay();
+    document.body.classList.add("touch"); game.touchMode = true;
+    if(!virtualKeys.has(code)) keysPressed.add(code);
+    if(!edgeOnly) virtualKeys.add(code);
+  });
+  const off = e=>{ virtualKeys.delete(code); };
+  el.addEventListener("pointerup", off);
+  el.addEventListener("pointercancel", off);
+  el.addEventListener("pointerleave", off);
+  el.addEventListener("contextmenu", e=> e.preventDefault());
+}
+bindTouchBtn("btnL", "KeyA"); bindTouchBtn("btnR", "KeyD");
+bindTouchBtn("btnU", "ArrowUp"); bindTouchBtn("btnD", "ArrowDown");
+bindTouchBtn("btnJump", "Space"); bindTouchBtn("btnAtk", "KeyJ");
+bindTouchBtn("btnGrap", "KeyK"); bindTouchBtn("btnMap", "KeyM", true);
+addEventListener("touchstart", ()=>{ document.body.classList.add("touch"); game.touchMode = true; }, { passive: true });
 let _padPrev = [];
 function pad(){ const ps = navigator.getGamepads ? navigator.getGamepads() : []; for(const p of ps) if(p) return p; return null; }
 function padBtn(i){ const p = pad(); return !!(p && p.buttons[i] && p.buttons[i].pressed); }
@@ -1546,7 +1586,8 @@ function drawHUD(){
   if(AC && audioHintT > 0){ audioHintT -= 0.01; }
   /* thanh thao tác một dòng thường trực ở mép dưới */
   px(0, VIEW_H - 11, VIEW_W, 11, "rgba(4,6,14,0.88)");
-  const bar = game.hasGrapple ? "A/D CHẠY - W NHẢY - J ĐÁNH - K MÓC - M BẢN ĐỒ - N TIẾNG" : "A/D CHẠY - W NHẢY (GIỮ = CAO HƠN) - J ĐÁNH - M BẢN ĐỒ - N TIẾNG";
+  const bar = game.touchMode ? "GIỮ NHẢY = NHẢY CAO HƠN - K + NÚT HƯỚNG = MÓC CÂU - XOAY NGANG MÁY CHO TO"
+    : game.hasGrapple ? "A/D CHẠY - W NHẢY - J ĐÁNH - K MÓC - M BẢN ĐỒ - N TIẾNG" : "A/D CHẠY - W NHẢY (GIỮ = CAO HƠN) - J ĐÁNH - M BẢN ĐỒ - N TIẾNG";
   drawTextC(bar, VIEW_W/2, VIEW_H - 10, C[17]);
 }
 function drawHelpCard(){
